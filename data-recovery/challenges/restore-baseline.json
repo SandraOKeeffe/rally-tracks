@@ -1,3 +1,15 @@
+{#- reuse_source leaves out loading the source, so a source kept by an earlier run (cleanup_source=false) is restored as is,
+    from the newest recovery point that has it (recovery_point_mode defaults to latest).
+    cleanup_restored and cleanup_source default to cleanup.
+    Switches go through p_bool: a JSON config may pass "false" as a string, which Jinja would treat as true (and,
+    for cleanup_source, delete the source). True, "true", False and "false" (any case) are accepted; anything else
+    fails to render, like an unknown corpus. -#}
+{% set p_bool = {"true": [true], "false": [false]} -%}
+{% set p_reuse_source = p_bool[reuse_source | default(false) | string | lower][0] -%}
+{% set p_validate_restore = p_bool[validate_restore | default(true) | string | lower][0] -%}
+{% set p_cleanup = p_bool[cleanup | default(true) | string | lower][0] -%}
+{% set p_cleanup_restored = p_bool[cleanup_restored | default(p_cleanup) | string | lower][0] -%}
+{% set p_cleanup_source = p_bool[cleanup_source | default(p_cleanup) | string | lower][0] -%}
 {
   "name": "restore-baseline",
   "description": "Load a Rally corpus into a source index or data stream, obtain a recovery point, restore it with mode rename and validate the restored index against the source",
@@ -11,6 +23,7 @@
         "restore_prefix": "{{ restore_prefix | default('rally-restore-') }}"
       }
     },
+    {%- if not p_reuse_source %}
     {
       "name": "delete-source",
       "operation": {
@@ -33,6 +46,7 @@
       },
       "clients": {{ bulk_indexing_clients | default(8) }}
     },
+    {%- endif %}
     {
       "name": "refresh-source",
       "operation": {
@@ -46,14 +60,14 @@
         "operation-type": "record-source",
         "index": "{{ p_source.target }}",
         "target_type": "{{ p_source.target_type }}",
-        "checksum_field": {{ (p_source.checksum_field if validate_restore | default(true) else none) | tojson }}
+        "checksum_field": {{ (p_source.checksum_field if p_validate_restore else none) | tojson }}
       }
     },
     {
       "name": "wait-for-recovery-point",
       "operation": {
         "operation-type": "wait-for-recovery-point",
-        "recovery_point_mode": "{{ recovery_point_mode | default('wait') }}",
+        "recovery_point_mode": "{{ recovery_point_mode | default('latest' if p_reuse_source else 'wait') }}",
         "recovery_repo": "{{ recovery_repo | default('data-recovery') }}",
         "timeout_secs": {{ recovery_point_timeout_secs | default(2400) }},
         "poll_interval_secs": {{ poll_interval_secs | default(10) }}
@@ -65,12 +79,11 @@
         "operation-type": "restore-recovery",
         "restore_prefix": "{{ restore_prefix | default('rally-restore-') }}",
         "timeout_secs": {{ recovery_timeout_secs | default(600) }},
-        "poll_interval_secs": {{ restore_poll_interval_secs | default(2) }},
-        "use_status_api": {{ use_status_api | default(false) | tojson }}
+        "poll_interval_secs": {{ restore_poll_interval_secs | default(2) }}
       }
     }
     {#- validate-restore and cleanup-recovery are left out when switched off: Rally fails a task whose runner makes no Elasticsearch request. -#}
-    {% if validate_restore | default(true) -%}
+    {% if p_validate_restore -%}
     ,
     {
       "name": "validate-restore",
@@ -79,12 +92,14 @@
       }
     }
     {%- endif %}
-    {% if cleanup | default(true) -%}
+    {% if p_cleanup_restored or p_cleanup_source -%}
     ,
     {
       "name": "cleanup-recovery",
       "operation": {
-        "operation-type": "cleanup-recovery"
+        "operation-type": "cleanup-recovery",
+        "cleanup_restored": {{ p_cleanup_restored | tojson }},
+        "cleanup_source": {{ p_cleanup_source | tojson }}
       }
     }
     {%- endif %}

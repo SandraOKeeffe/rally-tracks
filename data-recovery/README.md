@@ -18,16 +18,17 @@ Challenges for the platform limits and for cluster state growth will be added on
 ## `restore-baseline`
 
 1. `preflight`: checks `GET /_data_recovery/points` answers, and that the source name and `restore_prefix` are plain names (so a bad value fails before anything is indexed).
-2. `delete-source`, `create-source`, `index-source`, `refresh-source`: Rally's own `delete-index` and `create-index` (or `delete-data-stream` and `create-data-stream`), `bulk` and `refresh` operations. They (re)create the source with the corpus mapping (an index) or the cluster's matching templates (a data stream) and load `ingest_percentage` of the corpus with `bulk_indexing_clients` clients.
+2. `delete-source`, `create-source`, `index-source`, `refresh-source`: Rally's own `delete-index` and `create-index` (or `delete-data-stream` and `create-data-stream`), `bulk` and `refresh` operations. They (re)create the source with the corpus mapping (an index) or the cluster's matching templates (a data stream) and load `ingest_percentage` of the corpus with `bulk_indexing_clients` clients. With `reuse_source=true` these three tasks are left out (`refresh-source` still runs), see [Reusing the source](#reusing-the-source).
 3. `record-source`: reads the doc count back from the source (so it stays right with `ingest_percentage` and with bulk items Rally reported as errors) and, unless `validate_restore=false`, the sum of the corpus's checksum field. It fails if that field is not mapped as an integer type.
 4. `wait-for-recovery-point`: finds the earliest recovery point that started after indexing finished and has the source `complete`.
    * `recovery_point_mode=wait` (default, real deployments): points are created automatically (about every 30 minutes), so this can wait that long.
    * `recovery_point_mode=snapshot` (local deployments): creates the point by taking a snapshot into `recovery_repo`, and uses the point that starts with that snapshot (by the cluster's clock, so a load driver whose clock differs from the cluster's does not skip it).
-5. `restore-recovery`: `POST /_data_recovery/recoveries` with `mode: rename` and a unique name: `restore_prefix` plus a random part, as a prefix for an index and as a suffix for a data stream (see [Data streams](#data-streams)). It then polls the restored copy until it holds every source doc with no failed shards (404/503 and failed shards are treated as "not ready yet"; this poll is temporary until the recovery status API is deployed to QA). Starting and waiting are one task on purpose: Rally leaves a gap between tasks, so Rally's service time for this task is the restore duration. Set `use_status_api=true` to also wait on `GET /_data_recovery/recoveries/{id}`, which is still under development.
+   * `recovery_point_mode=latest` (the default with `reuse_source=true`): takes the newest existing point that has the source complete, without waiting or taking a snapshot, and fails at once if there is none. Only use it for a source that has not changed since that point was taken.
+5. `restore-recovery`: `POST /_data_recovery/recoveries` with `mode: rename` and a unique name: `restore_prefix` plus a random part, as a prefix for an index and as a suffix for a data stream (see [Data streams](#data-streams)). It then polls the recovery status API, `GET /_data_recovery/recoveries/{id}`, every `restore_poll_interval_secs` until the recovery is `completed`. It fails as soon as the recovery is `failed` or reports any `failures`, and after `recovery_timeout_secs`. A 404 or 503 from the status API is treated as "not visible yet". The restored copy itself is not queried while it is restored: a search on it can block until its shards are recovered, which on a large restore outlasts the client timeout. Starting and waiting are one task on purpose: Rally leaves a gap between tasks, so Rally's service time for this task is the restore duration.
 6. `validate-restore`: checks the restored copy against the source: the same doc count and, for a corpus with a checksum field, the same sum of that field. A mismatch fails the race with a message saying which check failed. It is a separate task so `restore-recovery` timing stays the pure restore. With `validate_restore=false` the task is left out of the schedule and the checksum is not recorded (for data too large to aggregate over).
-7. `cleanup-recovery`: deletes the restored copy and the source (with `DELETE /_data_stream/...` for data streams). It never deletes snapshots: a snapshot created in `snapshot` mode (named `rally-<8 hex>`) is left in `recovery_repo`. It refuses wildcard, list and other non-plain index names. With `cleanup=false` the task is left out of the schedule (Rally fails a task whose runner makes no Elasticsearch request), so the indices stay for inspection.
+7. `cleanup-recovery`: deletes the restored copy (`cleanup_restored`) and the source (`cleanup_source`), with `DELETE /_data_stream/...` for data streams. Both default to `cleanup`, so `cleanup_source=false` keeps the source for the next run while the restored copy is still deleted. It never deletes snapshots: a snapshot created in `snapshot` mode (named `rally-<8 hex>`) is left in `recovery_repo`. It refuses wildcard, list and other non-plain index names. When both are off (e.g. `cleanup=false`) the task is left out of the schedule (Rally fails a task whose runner makes no Elasticsearch request), so everything stays for inspection.
 
-Results: Rally's own timing for each task (`race.json`), where `restore-recovery` service time is the restore duration. `restore-recovery` also writes a one-line summary to the Rally log (it does not reach the console, since runners execute in a worker process): restored vs source docs, restore duration, primary shards, and the recovery point wait (reported separately, not part of the restore duration). The values the runner returns (`restore_duration_secs`, `source_docs`, `restored_docs`, `restored_primary_shards`, `recovery_point_wait_secs`) are only kept by a non-in-memory metrics store.
+Results: Rally's own timing for each task (`race.json`), where `restore-recovery` service time is the restore duration. `restore-recovery` also writes a one-line summary to the Rally log (it does not reach the console, since runners execute in a worker process): source docs, the restore duration as Rally measured it and as the cluster reports it (`completed_at` minus `started_at`), the recovery id, and the recovery point wait (reported separately, not part of the restore duration). The values the runner returns (`recovery_id`, `restore_duration_secs`, `server_restore_duration_secs`, `source_docs`, `recovery_point_wait_secs`) are only kept by a non-in-memory metrics store.
 
 All recovery API calls go through `DataRecoveryClient` in `track.py` and use the Elasticsearch-side `_data_recovery` APIs. The runners share state through a module-level object, so each of the track's own operations must run with a single client (Rally's `bulk` task can use several).
 
@@ -52,6 +53,15 @@ A data stream corpus has no mapping file: its data stream is created from the cl
 
 A restored data stream needs an index template that matches its new name, or the restore is refused. The restore therefore adds `restore_prefix` and a random part as a **suffix** for a data stream (e.g. `logs-benchmark-dev-rally-restore-1a2b3c`), which still matches `logs-*-*`, and as a prefix for an index. A large load may roll the data stream over, so the restore covers every backing index.
 
+### Reusing the source
+
+Loading a large corpus takes most of a race, so the source can be loaded once and restored by later runs:
+
+1. Load it and keep it: `corpus:nyc_taxis,cleanup_source:false` (the restored copy is still deleted).
+2. Restore it again: `corpus:nyc_taxis,reuse_source:true,cleanup_source:false`.
+
+With `reuse_source=true` the source is not deleted, created or loaded, and the corpus is not downloaded either (Rally only prepares corpora a scheduled task uses), so `ingest_percentage`, `bulk_size` and `bulk_indexing_clients` have no effect. Rally fixes the schedule before the race starts, so it cannot check whether the source exists and load it only if it does not: if it is missing, `record-source` fails and says so. Keep `corpus` the same as the run that loaded the source. `record-source` still reads the doc count and checksum from the source. `recovery_point_mode` defaults to `latest`, so `wait-for-recovery-point` takes the newest point that already has the source instead of waiting for a new one: the source has not changed since it was loaded, so any point that has it complete holds every doc (and `validate-restore` would catch one that does not). Set `recovery_point_mode` explicitly to wait for, or snapshot, a new point instead.
+
 ### Adding a corpus
 
 1. Copy its corpus entry into `corpora/<name>.json`, with `target-index` (or `target-data-stream`) set on every document. For an index, copy its index body into `mappings/<name>.json`.
@@ -62,19 +72,21 @@ A restored data stream needs an index template that matches its new name, or the
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `corpus` | `geonames` | Corpus to load into the source index or data stream, see [Corpora](#corpora). The source is deleted and recreated. |
+| `corpus` | `geonames` | Corpus to load into the source index or data stream, see [Corpora](#corpora). The source is deleted and recreated, unless `reuse_source` is set. |
+| `reuse_source` | `false` | Restore a source kept by an earlier run instead of loading it, see [Reusing the source](#reusing-the-source). |
 | `ingest_percentage` | `100` | Percentage of the corpus to load. |
 | `bulk_size` | `5000` | Docs per bulk request. |
 | `bulk_indexing_clients` | `8` | Clients loading the corpus. |
-| `recovery_point_mode` | `wait` | `wait` for automatic points, `snapshot` to create one via a snapshot (local only). |
+| `recovery_point_mode` | `wait` | `wait` for automatic points, `snapshot` to create one via a snapshot (local only), `latest` for the newest existing point. Defaults to `latest` with `reuse_source=true`. |
 | `recovery_repo` | `data-recovery` | Snapshot repository used in `snapshot` mode (the repository name on QA). A local cluster may use a different name, e.g. `recovery_repo:recovery-repo`. |
 | `recovery_point_timeout_secs` | `2400` | How long to wait for a usable recovery point. |
 | `poll_interval_secs` | `10` | Poll interval while waiting for a recovery point. |
 | `restore_prefix` | `rally-restore-` | Tag for restored names, with a random part added per run: a prefix for an index, a suffix for a data stream. |
 | `recovery_timeout_secs` | `600` | How long to wait for the restore to finish. |
-| `restore_poll_interval_secs` | `2` | Poll interval while waiting for the restore. |
-| `use_status_api` | `false` | Also wait on the recovery status API (under development). |
+| `restore_poll_interval_secs` | `2` | Poll interval of the recovery status API while waiting for the restore. |
 | `validate_restore` | `true` | Compare the restored copy with the source (doc count and checksum). |
-| `cleanup` | `true` | Delete the restored copy and the source at the end. Snapshots are never deleted. |
+| `cleanup` | `true` | Delete the restored copy and the source at the end. Snapshots are never deleted. The default for the two below. |
+| `cleanup_restored` | `true` | Delete the restored copy at the end. Defaults to `cleanup`. |
+| `cleanup_source` | `true` | Delete the source at the end. Defaults to `cleanup`; set it to `false` to reuse the source in the next run. |
 
-The defaults are defined in `track.json` (`corpus`) and `challenges/restore-baseline.json`. The runners require their params and do not repeat the defaults, and a unit test checks that this table matches the rendered track.
+The switches (`reuse_source`, `validate_restore`, `cleanup`, `cleanup_restored`, `cleanup_source`) accept `true`/`false` as booleans or as strings in any case, so `"false"` in a JSON config means false; any other value fails to load the track. The defaults are defined in `track.json` (`corpus`) and `challenges/restore-baseline.json`. The runners require their params and do not repeat the defaults, and a unit test checks that this table matches the rendered track.

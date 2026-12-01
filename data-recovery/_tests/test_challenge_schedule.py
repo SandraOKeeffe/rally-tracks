@@ -64,6 +64,8 @@ BASE = [
         ({"cleanup": False}, BASE + ["validate-restore"]),
         ({"validate_restore": False}, BASE + ["cleanup-recovery"]),
         ({"cleanup": False, "validate_restore": False}, BASE),
+        ({"cleanup_restored": False, "cleanup_source": False}, BASE + ["validate-restore"]),
+        ({"cleanup": False, "cleanup_restored": True}, BASE + ["validate-restore", "cleanup-recovery"]),
     ],
 )
 def test_optional_tasks_are_left_out_when_switched_off(params, expected):
@@ -72,9 +74,68 @@ def test_optional_tasks_are_left_out_when_switched_off(params, expected):
     assert list(_tasks(**params)) == expected
 
 
+@pytest.mark.parametrize(
+    "params, restored, source",
+    [
+        ({}, True, True),
+        ({"cleanup_source": False}, True, False),
+        ({"cleanup_restored": False}, False, True),
+        ({"cleanup": False, "cleanup_restored": True}, True, False),
+        ({"cleanup": False, "cleanup_source": True}, False, True),
+    ],
+)
+def test_cleanup_restored_and_cleanup_source_default_to_cleanup(params, restored, source):
+    operation = _tasks(**params)["cleanup-recovery"]["operation"]
+    assert (operation["cleanup_restored"], operation["cleanup_source"]) == (restored, source)
+
+
+@pytest.mark.parametrize("value, expected", [(False, False), ("false", False), ("False", False), (True, True), ("TRUE", True)])
+def test_switches_passed_as_strings_mean_what_they_say(value, expected):
+    # An esbench JSON config may pass "false" as a string; Jinja alone would treat it as true.
+    tasks = _tasks(cleanup_source=value, reuse_source=value, validate_restore=value)
+    assert tasks["cleanup-recovery"]["operation"]["cleanup_source"] is expected
+    assert ("index-source" not in tasks) is expected
+    assert ("validate-restore" in tasks) is expected
+
+
+@pytest.mark.parametrize("param", ["reuse_source", "validate_restore", "cleanup", "cleanup_restored", "cleanup_source"])
+@pytest.mark.parametrize("value", ["no", "0", "yes", ""])
+def test_switches_that_are_not_true_or_false_fail_to_render(param, value):
+    with pytest.raises(jinja2.exceptions.UndefinedError):
+        _render(**{param: value})
+
+
+@pytest.mark.parametrize("corpus", CORPORA)
+def test_reuse_source_leaves_out_loading_the_source(corpus):
+    rendered = _render(corpus=corpus, reuse_source=True)
+    tasks = [task["name"] for task in rendered["challenges"][0]["schedule"]]
+    assert tasks == [name for name in BASE if name not in ("delete-source", "create-source", "index-source")] + [
+        "validate-restore",
+        "cleanup-recovery",
+    ]
+    # No task uses the corpus, so Rally neither downloads nor decompresses it.
+    assert not any("corpora" in task["operation"] for task in rendered["challenges"][0]["schedule"])
+
+
+@pytest.mark.parametrize(
+    "params, mode",
+    [
+        ({}, "wait"),
+        ({"reuse_source": True}, "latest"),
+        ({"reuse_source": True, "recovery_point_mode": "snapshot"}, "snapshot"),
+        ({"recovery_point_mode": "snapshot"}, "snapshot"),
+    ],
+)
+def test_a_reused_source_uses_the_latest_recovery_point_by_default(params, mode):
+    mode_param = _tasks(**params)["wait-for-recovery-point"]["operation"]["recovery_point_mode"]
+    assert mode_param == mode
+    assert mode_param in track.RECOVERY_POINT_MODES
+
+
 def test_challenge_provides_every_param_its_runners_require():
     operations = {task["operation"]["operation-type"]: task["operation"] for task in _tasks().values()}
-    for runner in (track.DataRecoveryPreflight, track.RecordSource, track.WaitForRecoveryPoint, track.RestoreRecovery):
+    runners = (track.DataRecoveryPreflight, track.RecordSource, track.WaitForRecoveryPoint, track.RestoreRecovery, track.CleanupRecovery)
+    for runner in runners:
         missing = set(runner.required_params) - set(operations[runner.name])
         assert not missing, f"{runner.name} requires {sorted(missing)} but the challenge does not set them"
 
@@ -158,7 +219,8 @@ README_PARAMS = {
     "restore_prefix": ("restore-recovery", ("operation", "restore_prefix")),
     "recovery_timeout_secs": ("restore-recovery", ("operation", "timeout_secs")),
     "restore_poll_interval_secs": ("restore-recovery", ("operation", "poll_interval_secs")),
-    "use_status_api": ("restore-recovery", ("operation", "use_status_api")),
+    "cleanup_restored": ("cleanup-recovery", ("operation", "cleanup_restored")),
+    "cleanup_source": ("cleanup-recovery", ("operation", "cleanup_source")),
 }
 
 
@@ -171,7 +233,7 @@ def _readme_defaults():
 
 def test_readme_parameter_table_matches_the_track_defaults():
     documented = _readme_defaults()
-    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore"}
+    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore", "reuse_source"}
     tasks = _tasks()
     for name, (task_name, path) in README_PARAMS.items():
         actual = tasks[task_name]
@@ -181,3 +243,4 @@ def test_readme_parameter_table_matches_the_track_defaults():
         assert documented[name].lower() == actual, f"README default for {name} is {documented[name]}, the track uses {actual}"
     assert documented["cleanup"] == "true" and "cleanup-recovery" in tasks
     assert documented["validate_restore"] == "true" and "validate-restore" in tasks
+    assert documented["reuse_source"] == "false" and "index-source" in tasks

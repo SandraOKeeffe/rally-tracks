@@ -46,23 +46,6 @@ def api_error(status, body, message="search_phase_execution_exception"):
     return elasticsearch.ApiError(message, meta, body)
 
 
-_RESTORING_REASON = "index [x] is currently being restored from a snapshot and is temporarily unavailable"
-# The error body a count on a restoring index returns (shape taken from a real QA run).
-RESTORING_BODY = {
-    "error": {
-        "root_cause": [
-            {"type": "shard_restoring_exception", "reason": _RESTORING_REASON, "index": "x", "recovery_id": "recovery-v1-default-abc"}
-        ],
-        "type": "search_phase_execution_exception",
-        "reason": "all shards failed",
-        "phase": "query",
-        "grouped": True,
-        "failed_shards": [
-            {"shard": 0, "index": "x", "node": None, "reason": {"type": "shard_restoring_exception", "reason": _RESTORING_REASON}}
-        ],
-    },
-    "status": 403,
-}
 SECURITY_BODY = {
     "error": {
         "root_cause": [{"type": "security_exception", "reason": "action is unauthorized"}],
@@ -71,31 +54,6 @@ SECURITY_BODY = {
     },
     "status": 403,
 }
-
-
-def test_str_of_a_real_api_error_does_not_contain_the_restoring_exception_type():
-    # This is why the type must be read from the body: matching it in str(exc) never works.
-    assert "shard_restoring_exception" not in str(api_error(403, RESTORING_BODY))
-
-
-def test_is_not_ready_for_a_real_restoring_api_error():
-    assert track._is_not_ready(api_error(403, RESTORING_BODY))
-
-
-def test_is_not_ready_when_only_the_failed_shard_names_the_type():
-    body = {"error": {"root_cause": [], "failed_shards": RESTORING_BODY["error"]["failed_shards"]}}
-    assert track._is_not_ready(api_error(403, body))
-
-
-def test_is_not_ready_for_404_and_503():
-    assert track._is_not_ready(FakeApiError(404))
-    assert track._is_not_ready(FakeApiError(503))
-
-
-def test_is_not_ready_is_false_for_other_403s_and_other_errors():
-    assert not track._is_not_ready(api_error(403, SECURITY_BODY))
-    assert not track._is_not_ready(FakeApiError(500))
-    assert not track._is_not_ready(ValueError("boom"))
 
 
 class FakeResponse:
@@ -152,7 +110,8 @@ def _set_indexed(index="src", docs=3, at=0, source_type="index"):
 PREFLIGHT_PARAMS = {"source_index": "src", "restore_prefix": "rally-restore-"}
 RECORD_PARAMS = {"index": "src", "target_type": "index", "checksum_field": "n"}
 WAIT_PARAMS = {"recovery_point_mode": "wait", "recovery_repo": "data-recovery", "timeout_secs": 100, "poll_interval_secs": 0}
-RESTORE_PARAMS = {"restore_prefix": "rally-restore-", "timeout_secs": 100, "poll_interval_secs": 0, "use_status_api": False}
+RESTORE_PARAMS = {"restore_prefix": "rally-restore-", "timeout_secs": 100, "poll_interval_secs": 0}
+CLEANUP_PARAMS = {"cleanup_restored": True, "cleanup_source": True}
 
 
 @pytest.mark.asyncio
@@ -259,6 +218,42 @@ async def test_wait_for_recovery_point_snapshot_mode_uses_the_snapshot_start_not
 
 
 @pytest.mark.asyncio
+async def test_wait_for_recovery_point_latest_mode_takes_the_newest_point_with_the_source_complete():
+    # Indexed after every point: wait mode would skip them all, latest mode does not look at indexed_at.
+    _set_indexed(at=100)
+
+    def handler(method, path, params, body):
+        if path == "/_data_recovery/points":
+            return {"recovery_points": [_point(30, 31), _point(10, 11), _point(20, 21)]}
+        complete = params["recovery_point_end_time"] in (_ts(11), _ts(21))  # the newest point (31) lacks it
+        return {"sources": [{"name": "src", "type": "index", "complete": complete}]}
+
+    es = FakeEs(handler)
+    result = await track.WaitForRecoveryPoint()(es, {**WAIT_PARAMS, "recovery_point_mode": "latest", "timeout_secs": -1})
+    assert result["recovery_point_end_time"] == _ts(21)
+    assert track.STATE.recovery_point_end_time == _ts(21)
+    assert result["snapshot"] is None
+    assert not any(c[0] == "PUT" for c in es.calls)
+    # Newest first, stopping at the first point that has the source.
+    assert [c[2]["recovery_point_end_time"] for c in es.calls if c[1] == "/_data_recovery/sources"] == [_ts(31), _ts(21)]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_recovery_point_latest_mode_fails_without_waiting_when_no_point_has_the_source():
+    _set_indexed()
+
+    def handler(method, path, params, body):
+        if path == "/_data_recovery/points":
+            return {"recovery_points": [_point(10, 11)]}
+        return {"sources": []}
+
+    es = FakeEs(handler)
+    with pytest.raises(RuntimeError, match=r"no recovery point has \[src\] complete"):
+        await track.WaitForRecoveryPoint()(es, {**WAIT_PARAMS, "recovery_point_mode": "latest"})
+    assert len(es.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_wait_for_recovery_point_times_out():
     _set_indexed(at=0)
     es = FakeEs(lambda *a: {"recovery_points": []})
@@ -289,13 +284,27 @@ def _set_recovery_point():
     track.STATE.recovery_point_wait_secs = 0.5
 
 
-def _count_body(count, total=1, failed=0):
-    """A ``_count`` response, including the ``_shards`` header the restore poll reads."""
-    return {"count": count, "_shards": {"total": total, "successful": total - failed, "skipped": 0, "failed": failed}}
+def _recovery(status="completed", percent=100, failures=(), started="2026-12-01T15:13:37.425Z", completed="2026-12-01T15:21:12.984Z"):
+    """A ``GET /_data_recovery/recoveries/{id}`` response (shape taken from a real QA run)."""
+    body = {
+        "recovery_id": "id1",
+        "status": status,
+        "recovery_point": {"start_time": "2026-12-01T15:12:49.064Z", "end_time": "2026-12-01T15:13:10.891Z"},
+        "destination_mode": "rename",
+        "sources": [{"source": "src", "type": "index", "destination": "rally-restore-d6e82b-src"}],
+        "metadata": {},
+        "started_at": started,
+        "progress": {"percent_complete": percent},
+        "failures": list(failures),
+        "total_failure_count": len(failures),
+    }
+    if completed is not None:
+        body["completed_at"] = completed
+    return body
 
 
-def _restore_handler(on_other):
-    """Handle the restore start request; everything else goes to ``on_other``."""
+def _restore_handler(on_status=lambda: _recovery()):
+    """Handle the restore start request and answer status requests with ``on_status()``; anything else fails the test."""
 
     def handler(method, path, params, body):
         if method == "POST" and path == "/_data_recovery/recoveries":
@@ -304,69 +313,50 @@ def _restore_handler(on_other):
             destination = strategy.get("prefix", "") + source + strategy.get("suffix", "")
             source_type = track.STATE.source_type
             return {"recovery_id": "id1", "resolved_sources": [{"source": source, "type": source_type, "destination": destination}]}
-        return on_other(method, path, params, body)
+        if method == "GET" and path == "/_data_recovery/recoveries/id1":
+            return on_status()
+        raise AssertionError(f"unexpected request {method} {path}")
 
     return handler
 
 
+def _statuses(*responses):
+    """``on_status`` that answers with each response (or raises it) in turn."""
+    pending = list(responses)
+
+    def on_status():
+        response = pending.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    on_status.pending = pending
+    return on_status
+
+
 @pytest.mark.asyncio
-async def test_restore_recovery_starts_restore_retries_transient_errors_and_reports_metrics():
+async def test_restore_recovery_starts_restore_waits_for_the_status_api_and_reports_metrics():
     _set_recovery_point()
-    errors = [FakeApiError(404), FakeApiError(503)]
-
-    def other(method, path, params, body):
-        if path.endswith("/_count"):
-            if errors:
-                raise errors.pop(0)
-            return _count_body(3, total=2)
-        raise AssertionError(f"unexpected request {method} {path}")
-
-    es = FakeEs(_restore_handler(other))
+    on_status = _statuses(FakeApiError(404), _recovery("running", 10), FakeApiError(503), _recovery("running", 80), _recovery())
+    es = FakeEs(_restore_handler(on_status))
     result = await track.RestoreRecovery()(es, RESTORE_PARAMS)
 
-    start = next(c for c in es.calls if c[0] == "POST")
+    start = es.calls[0]
+    assert start[:2] == ("POST", "/_data_recovery/recoveries")
     assert start[3]["recovery_point_end_time"] == _ts(21)
     assert start[3]["sources"] == ["src"]
     assert start[3]["mode"] == "rename"
+    assert on_status.pending == []
     assert track.STATE.recovery_id == "id1"
-    assert track.STATE.destination.startswith("rally-restore-")
-    assert track.STATE.destination.endswith("-src")
-    assert result["restored_docs"] == 3
+    assert track.STATE.destination.startswith("rally-restore-") and track.STATE.destination.endswith("-src")
+    assert result["recovery_id"] == "id1"
     assert result["source_docs"] == 3
-    assert result["restored_primary_shards"] == 2
     assert result["restore_duration_secs"] >= 0
+    assert result["server_restore_duration_secs"] == pytest.approx(455.559)
     assert result["recovery_point_wait_secs"] == 0.5
-    # The successful poll is the last request, so nothing else (such as a shard count) adds to the timed restore.
-    assert es.calls[-1][1] == f"/{track.STATE.destination}/_count"
-    assert not any("_cat" in c[1] for c in es.calls)
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_retries_403_shard_restoring_exception():
-    _set_recovery_point()
-    errors = [api_error(403, RESTORING_BODY), api_error(403, RESTORING_BODY)]
-
-    def other(method, path, params, body):
-        if path.endswith("/_count"):
-            if errors:
-                raise errors.pop(0)
-            return _count_body(3)
-        raise AssertionError(f"unexpected request {method} {path}")
-
-    result = await track.RestoreRecovery()(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
-    assert result["restored_docs"] == 3
-    assert errors == []
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_does_not_retry_other_403_errors():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        raise api_error(403, SECURITY_BODY, message="security_exception")
-
-    with pytest.raises(elasticsearch.ApiError):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
+    # Only the start request and status polls: the restored copy is never queried while it is being restored,
+    # and the poll that sees it completed is the last request of the timed restore.
+    assert {c[1] for c in es.calls} == {"/_data_recovery/recoveries", "/_data_recovery/recoveries/id1"}
 
 
 @pytest.mark.asyncio
@@ -374,93 +364,88 @@ async def test_restore_recovery_reports_summary(monkeypatch):
     _set_recovery_point()
     reported = []
     monkeypatch.setattr(track, "_report", reported.append)
-
-    def other(method, path, params, body):
-        return _count_body(3)
-
-    await track.RestoreRecovery()(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
+    await track.RestoreRecovery()(FakeEs(_restore_handler()), RESTORE_PARAMS)
     assert len(reported) == 1
-    assert "3/3 docs" in reported[0]
-    assert "1 primary shards" in reported[0]
+    assert "(3 docs)" in reported[0]
+    assert "cluster reports 455.56s" in reported[0]
+    assert "recovery [id1]" in reported[0]
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_without_completed_at_reports_no_server_duration():
+    _set_recovery_point()
+    result = await track.RestoreRecovery()(FakeEs(_restore_handler(lambda: _recovery(completed=None))), RESTORE_PARAMS)
+    assert result["server_restore_duration_secs"] is None
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_fails_when_the_recovery_failed():
+    _set_recovery_point()
+    with pytest.raises(RuntimeError, match=r"recovery \[id1\] is \[failed\]"):
+        await track.RestoreRecovery()(FakeEs(_restore_handler(lambda: _recovery("failed", 40))), RESTORE_PARAMS)
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_fails_when_the_recovery_reports_failures():
+    _set_recovery_point()
+    failures = [{"source": "src", "reason": "boom"}]
+    with pytest.raises(RuntimeError, match=r"is \[running\] with 1 failures: .*boom"):
+        await track.RestoreRecovery()(FakeEs(_restore_handler(lambda: _recovery("running", 40, failures))), RESTORE_PARAMS)
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_fails_when_completed_with_failures():
+    _set_recovery_point()
+    failures = [{"source": "src", "reason": "boom"}]
+    with pytest.raises(RuntimeError, match=r"is \[completed\] with 1 failures"):
+        await track.RestoreRecovery()(FakeEs(_restore_handler(lambda: _recovery(failures=failures))), RESTORE_PARAMS)
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_times_out_while_still_running():
+    _set_recovery_point()
+    with pytest.raises(RuntimeError, match=r"still \[running\] after -1.0s"):
+        await track.RestoreRecovery()(FakeEs(_restore_handler(lambda: _recovery("running", 50))), {**RESTORE_PARAMS, "timeout_secs": -1})
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_times_out_when_the_recovery_is_never_visible():
+    _set_recovery_point()
+
+    def not_found():
+        raise FakeApiError(404)
+
+    with pytest.raises(RuntimeError, match=r"still \[None\]"):
+        await track.RestoreRecovery()(FakeEs(_restore_handler(not_found)), {**RESTORE_PARAMS, "timeout_secs": -1})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [FakeApiError(500), api_error(403, SECURITY_BODY, message="security_exception")])
+async def test_restore_recovery_fails_on_other_status_api_errors(error):
+    _set_recovery_point()
+
+    def fail():
+        raise error
+
+    with pytest.raises(type(error)):
+        await track.RestoreRecovery()(FakeEs(_restore_handler(fail)), RESTORE_PARAMS)
 
 
 @pytest.mark.asyncio
 async def test_restore_recovery_uses_unique_prefix_per_run():
     _set_recovery_point()
-
-    def other(method, path, params, body):
-        return _count_body(3)
-
     runner = track.RestoreRecovery()
-    await runner(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
+    await runner(FakeEs(_restore_handler()), RESTORE_PARAMS)
     first = track.STATE.destination
-    await runner(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
+    await runner(FakeEs(_restore_handler()), RESTORE_PARAMS)
     assert track.STATE.destination != first
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_fails_on_unexpected_error():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        raise FakeApiError(500)
-
-    with pytest.raises(FakeApiError):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_fails_on_doc_count_mismatch_after_timeout():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        return _count_body(1)
-
-    with pytest.raises(RuntimeError, match="expected 3"):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), {**RESTORE_PARAMS, "timeout_secs": -1})
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_keeps_polling_while_shards_have_failed():
-    _set_recovery_point()
-    bodies = [_count_body(3, total=4, failed=2), _count_body(2, total=4, failed=1), _count_body(3, total=4, failed=0)]
-
-    def other(method, path, params, body):
-        return bodies.pop(0)
-
-    result = await track.RestoreRecovery()(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
-    assert bodies == []
-    assert result["restored_docs"] == 3
-    assert result["restored_primary_shards"] == 4
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_timeout_reports_failed_shards():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        return _count_body(3, total=4, failed=2)
-
-    with pytest.raises(RuntimeError, match=r"has 3 docs and 2 failed shards .* expected 3 docs and 0 failed shards"):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), {**RESTORE_PARAMS, "timeout_secs": -1})
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_fails_when_more_docs_than_the_source():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        return _count_body(4)
-
-    with pytest.raises(RuntimeError, match="has 4 docs, expected 3"):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), RESTORE_PARAMS)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", [".rally-", "_rally-", "rally%2C", "rally#", "Rally restore-", "a,b-", "*-"])
 async def test_restore_recovery_refuses_unsafe_prefix_before_starting_the_restore(prefix):
     _set_recovery_point()
-    es = FakeEs(_restore_handler(lambda *a: _count_body(3)))
+    es = FakeEs(_restore_handler())
     with pytest.raises(ValueError, match="not a plain index name"):
         await track.RestoreRecovery()(es, {**RESTORE_PARAMS, "restore_prefix": prefix})
     assert es.calls == []
@@ -507,25 +492,43 @@ async def test_restore_recovery_renames_a_data_stream_with_a_suffix():
     _set_recovery_point()
     track.STATE.source_index = "logs-benchmark-dev"
     track.STATE.source_type = "data_stream"
-    es = FakeEs(_restore_handler(lambda *a: _count_body(3)))
+    es = FakeEs(_restore_handler())
     await track.RestoreRecovery()(es, RESTORE_PARAMS)
 
-    start = next(c for c in es.calls if c[0] == "POST")
+    start = es.calls[0]
     assert set(start[3]["rename_strategy"]) == {"suffix"}
     assert start[3]["rename_strategy"]["suffix"].startswith("-rally-restore-")
     # The restored data stream keeps the source's name in front, so it matches the same templates (logs-*-*).
     assert track.STATE.destination.startswith("logs-benchmark-dev-rally-restore-")
-    assert es.calls[-1][1] == f"/{track.STATE.destination}/_count"
 
 
 @pytest.mark.asyncio
 async def test_restore_recovery_renames_an_index_with_a_prefix():
     _set_recovery_point()
-    es = FakeEs(_restore_handler(lambda *a: _count_body(3)))
+    es = FakeEs(_restore_handler())
     await track.RestoreRecovery()(es, RESTORE_PARAMS)
-    start = next(c for c in es.calls if c[0] == "POST")
+    start = es.calls[0]
     assert set(start[3]["rename_strategy"]) == {"prefix"}
     assert track.STATE.destination.startswith("rally-restore-") and track.STATE.destination.endswith("-src")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_id", ["../../geonames", "a/b", "id?x=1", "id#x", "", None, ".hidden"])
+async def test_restore_recovery_refuses_an_unsafe_recovery_id_before_polling(recovery_id):
+    _set_recovery_point()
+
+    def handler(method, path, params, body):
+        if method == "POST":
+            return {"recovery_id": recovery_id, "resolved_sources": [{"source": "src", "type": "index", "destination": "x-src"}]}
+        raise AssertionError(f"unexpected request {method} {path}")
+
+    with pytest.raises(ValueError, match="not a plain recovery id name"):
+        await track.RestoreRecovery()(FakeEs(handler), RESTORE_PARAMS)
+    assert track.STATE.recovery_id is None
+
+
+def test_a_real_recovery_id_is_a_plain_name():
+    assert track._require_plain_name("recovery-v1-default-2VjLJgieRTSjNesq1Y8-Rw", "recovery id")
 
 
 @pytest.mark.asyncio
@@ -540,45 +543,6 @@ async def test_restore_recovery_fails_when_the_source_resolves_as_another_type()
 
 
 @pytest.mark.asyncio
-async def test_restore_recovery_status_api_failed():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        return {"status": "failed"}
-
-    with pytest.raises(RuntimeError, match="failed"):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), {**RESTORE_PARAMS, "use_status_api": True})
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_status_api_completed_then_waits_for_docs():
-    _set_recovery_point()
-    statuses = ["running", "running", "completed"]
-
-    def other(method, path, params, body):
-        if path.startswith("/_data_recovery/recoveries/"):
-            return {"status": statuses.pop(0)}
-        return _count_body(3)
-
-    es = FakeEs(_restore_handler(other))
-    result = await track.RestoreRecovery()(es, {**RESTORE_PARAMS, "use_status_api": True})
-    assert statuses == []
-    assert result["restored_docs"] == 3
-    assert ("GET", "/_data_recovery/recoveries/id1", None, None) in es.calls
-
-
-@pytest.mark.asyncio
-async def test_restore_recovery_status_api_times_out_while_still_running():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        return {"status": "running"}
-
-    with pytest.raises(RuntimeError, match=r"still \[running\]"):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), {**RESTORE_PARAMS, "use_status_api": True, "timeout_secs": -1})
-
-
-@pytest.mark.asyncio
 async def test_cleanup_deletes_both_indices_ignores_missing_and_never_deletes_snapshots():
     _set_indexed()
     track.STATE.destination = "restored-src"
@@ -589,11 +553,38 @@ async def test_cleanup_deletes_both_indices_ignores_missing_and_never_deletes_sn
         return {}
 
     es = FakeEs(handler)
-    result = await track.CleanupRecovery()(es, {})
-    assert result["cleaned_up"] is True
+    result = await track.CleanupRecovery()(es, CLEANUP_PARAMS)
+    assert result["cleaned_up"] == ["restored-src", "src"]
     assert ("DELETE", "/restored-src", None, None) in es.calls
     assert ("DELETE", "/src", None, None) in es.calls
     assert not any("_snapshot" in call[1] for call in es.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cleanup_restored, cleanup_source, deleted",
+    [(True, False, ["/restored-src"]), (False, True, ["/src"])],
+)
+async def test_cleanup_deletes_only_what_is_switched_on(cleanup_restored, cleanup_source, deleted):
+    _set_indexed()
+    track.STATE.destination = "restored-src"
+    es = FakeEs(lambda *a: {})
+    params = {"cleanup_restored": cleanup_restored, "cleanup_source": cleanup_source}
+    result = await track.CleanupRecovery()(es, params)
+    assert [c[1] for c in es.calls] == deleted
+    assert result["cleaned_up"] == [path.lstrip("/") for path in deleted]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["cleanup_restored", "cleanup_source"])
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None])
+async def test_cleanup_refuses_switches_that_are_not_booleans_without_deleting(key, value):
+    _set_indexed()
+    track.STATE.destination = "restored-src"
+    es = FakeEs(lambda *a: {})
+    with pytest.raises(ValueError, match=rf"\[{key}\] must be true or false"):
+        await track.CleanupRecovery()(es, {**CLEANUP_PARAMS, key: value})
+    assert es.calls == []
 
 
 @pytest.mark.asyncio
@@ -601,7 +592,7 @@ async def test_cleanup_deletes_data_streams_with_the_data_stream_api():
     _set_indexed(index="logs-benchmark-dev", source_type="data_stream")
     track.STATE.destination = "logs-benchmark-dev-rally-restore-abc123"
     es = FakeEs(lambda *a: {})
-    await track.CleanupRecovery()(es, {})
+    await track.CleanupRecovery()(es, CLEANUP_PARAMS)
     assert [c[:2] for c in es.calls] == [
         ("DELETE", "/_data_stream/logs-benchmark-dev-rally-restore-abc123"),
         ("DELETE", "/_data_stream/logs-benchmark-dev"),
@@ -643,7 +634,7 @@ async def test_cleanup_refuses_unsafe_names_without_deleting(name):
     track.STATE.source_index = name
     es = FakeEs(lambda *a: {})
     with pytest.raises(ValueError, match="not a plain index name"):
-        await track.CleanupRecovery()(es, {})
+        await track.CleanupRecovery()(es, CLEANUP_PARAMS)
     assert es.calls == []
 
 
@@ -747,6 +738,17 @@ async def test_record_source_fails_on_an_empty_source():
     assert track.STATE.source_index is None
 
 
+@pytest.mark.asyncio
+async def test_record_source_explains_a_missing_source():
+    # With reuse_source=true nothing creates the source, so a missing one must say how to load it.
+    def handler(method, path, params, body):
+        raise FakeApiError(404)
+
+    with pytest.raises(RuntimeError, match=r"\[src\] does not exist: load it with reuse_source=false"):
+        await track.RecordSource()(FakeEs(handler), RECORD_PARAMS)
+    assert track.STATE.source_index is None
+
+
 def _validation_handler(count, checksum):
     def handler(method, path, params, body):
         if path.endswith("/_count"):
@@ -807,17 +809,6 @@ async def test_validate_restore_without_checksum_field_only_compares_counts():
     assert not any(c[1].endswith("/_search") for c in es.calls)
 
 
-@pytest.mark.asyncio
-async def test_restore_recovery_reports_not_queryable_distinctly():
-    _set_recovery_point()
-
-    def other(method, path, params, body):
-        raise FakeApiError(503)
-
-    with pytest.raises(RuntimeError, match="not queryable"):
-        await track.RestoreRecovery()(FakeEs(_restore_handler(other)), {**RESTORE_PARAMS, "timeout_secs": -1})
-
-
 def test_register_registers_all_runners():
     class Registry:
         def __init__(self):
@@ -846,6 +837,7 @@ def test_register_registers_all_runners():
         (track.RecordSource, RECORD_PARAMS),
         (track.WaitForRecoveryPoint, WAIT_PARAMS),
         (track.RestoreRecovery, RESTORE_PARAMS),
+        (track.CleanupRecovery, CLEANUP_PARAMS),
     ],
 )
 async def test_runners_fail_clearly_when_a_required_param_is_missing(runner, base_params):
@@ -862,6 +854,7 @@ def test_required_params_cover_every_param_the_runners_read():
     assert set(RECORD_PARAMS) == set(track.RecordSource.required_params)
     assert set(WAIT_PARAMS) == set(track.WaitForRecoveryPoint.required_params)
     assert set(RESTORE_PARAMS) == set(track.RestoreRecovery.required_params)
+    assert set(CLEANUP_PARAMS) == set(track.CleanupRecovery.required_params)
 
 
 @pytest.mark.asyncio

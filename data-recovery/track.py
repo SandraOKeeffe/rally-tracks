@@ -25,8 +25,16 @@ from esrally.utils import console
 
 logger = logging.getLogger(__name__)
 
-# Statuses returned while a restored index is still being created / allocated.
+# Statuses the recovery status API may return just after a recovery is started, before it is visible.
 TRANSIENT_STATUSES = (404, 503)
+
+# How wait-for-recovery-point gets a point: wait for an automatic one, create one with a snapshot, or take
+# the newest existing one (for a source reused from an earlier run).
+RECOVERY_POINT_MODES = ("wait", "snapshot", "latest")
+
+# Recovery statuses reported by ``GET /_data_recovery/recoveries/{id}`` that end the wait.
+RECOVERY_COMPLETED = "completed"
+RECOVERY_FAILED = "failed"
 
 # What a corpus loads into, as named in ``corpus_config`` in track.json and in ``resolved_sources``.
 TARGET_TYPES = ("index", "data_stream")
@@ -45,40 +53,6 @@ def _unwrap(response):
 
 def _status(exc):
     return getattr(exc, "status_code", None) or getattr(exc, "status", None)
-
-
-RESTORING_ERROR_TYPE = "shard_restoring_exception"
-
-
-def _is_restoring_error(exc):
-    """True if the error says the index is currently being restored from a snapshot.
-
-    The error type has to be read from the structured response body: ``str(ApiError)`` only contains
-    the root cause *reason*, never its *type*, so matching ``shard_restoring_exception`` in ``str(exc)``
-    never matches a real error. The reason text is checked as a fallback.
-    """
-    body = getattr(exc, "body", None)
-    if isinstance(body, (bytes, str)):
-        try:
-            body = json.loads(body)
-        except ValueError:
-            body = None
-    error = body.get("error") if isinstance(body, dict) else None
-    if isinstance(error, dict):
-        causes = [error, *(error.get("root_cause") or [])]
-        causes += [failed.get("reason") for failed in error.get("failed_shards") or [] if isinstance(failed, dict)]
-        if any(isinstance(cause, dict) and cause.get("type") == RESTORING_ERROR_TYPE for cause in causes):
-            return True
-    return "currently being restored from a snapshot" in str(exc)
-
-
-def _is_not_ready(exc):
-    """True while a restored index is still being created / allocated.
-
-    That is a 404 or 503, or a 403 ``shard_restoring_exception`` ("currently being restored from a
-    snapshot and is temporarily unavailable"). Other 403s are real permission errors and are not retried.
-    """
-    return _status(exc) in TRANSIENT_STATUSES or _is_restoring_error(exc)
 
 
 def _parse_ts(value):
@@ -111,6 +85,14 @@ def _require_plain_name(name, kind):
             f"[{name}] is not a plain {kind} name: it must start with a letter or digit and only contain letters, digits, . _ -"
         )
     return name
+
+
+def _require_bool(params, key):
+    """A switch must be a real boolean: a string such as ``"false"`` would be truthy and, for cleanup, delete data."""
+    value = params[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"[{key}] must be true or false, got {value!r}")
+    return value
 
 
 def _require_plain_index_name(name):
@@ -156,7 +138,7 @@ class DataRecoveryClient:
         return await self._request("POST", "/_data_recovery/recoveries", body=body)
 
     async def get_recovery(self, recovery_id):
-        # The status endpoint is under development and rejected ids on the local build.
+        """Status of one recovery: ``status``, ``progress.percent_complete``, ``failures``, ``started_at``, ``completed_at``."""
         return await self._request("GET", f"/_data_recovery/recoveries/{recovery_id}")
 
     # Local deployments only: a recovery point is created by taking a snapshot into the recovery repository.
@@ -167,12 +149,6 @@ class DataRecoveryClient:
     async def count(self, index):
         body = await self._request("GET", f"/{index}/_count")
         return body["count"]
-
-    # TEMPORARY, with ``RestoreRecovery._wait_for_docs``: remove both once the recovery status API is deployed to QA.
-    async def count_with_shards(self, index):
-        """Doc count plus the number of shards that answered and the number that failed to."""
-        body = await self._request("GET", f"/{index}/_count")
-        return body["count"], body["_shards"]["total"], body["_shards"]["failed"]
 
     async def field_types(self, target, field):
         """Mapped types of a field across the indices behind ``target`` (an index or a data stream).
@@ -274,7 +250,13 @@ class RecordSource(_Runner):
             _require_plain_name(checksum_field, "field")
         client = DataRecoveryClient(es)
 
-        docs = await client.count(index)
+        try:
+            docs = await client.count(index)
+        except Exception as e:
+            if _status(e) != 404:
+                raise
+            # Only reachable with reuse_source=true: otherwise the source was just created.
+            raise RuntimeError(f"[{index}] does not exist: load it with reuse_source=false (and cleanup_source=false to keep it)") from e
         if docs < 1:
             raise RuntimeError(f"[{index}] holds no docs after loading the corpus")
         expected_checksum = None
@@ -314,6 +296,14 @@ class WaitForRecoveryPoint(_Runner):
         client = DataRecoveryClient(es)
         started = time.monotonic()
 
+        if mode == "latest":
+            # The source was loaded by an earlier run and has not changed since, so the newest point that
+            # has it complete holds every doc: no snapshot and no waiting. validate-restore catches a stale one.
+            point = await self._latest_point(client)
+            if point is None:
+                raise RuntimeError(f"no recovery point has [{STATE.source_index}] complete")
+            return self._found(point, started, snapshot_name=None)
+
         # Snapshots are left in place: the track never deletes them.
         snapshot_name = None
         # Earliest start time a usable point can have. In wait mode that is when the source was recorded, by
@@ -326,7 +316,7 @@ class WaitForRecoveryPoint(_Runner):
             body = await client.create_snapshot(repository, snapshot_name, STATE.source_index)
             not_before = datetime.fromtimestamp(body["snapshot"]["start_time_in_millis"] / 1000, timezone.utc)
         elif mode != "wait":
-            raise ValueError(f"recovery_point_mode must be 'wait' or 'snapshot', got [{mode}]")
+            raise ValueError(f"recovery_point_mode must be one of {list(RECOVERY_POINT_MODES)}, got [{mode}]")
 
         while True:
             point = await self._usable_point(client, not_before)
@@ -335,7 +325,10 @@ class WaitForRecoveryPoint(_Runner):
             if time.monotonic() - started > timeout:
                 raise RuntimeError(f"no recovery point covering [{STATE.source_index}] after {timeout}s")
             await asyncio.sleep(interval)
+        return self._found(point, started, snapshot_name)
 
+    @staticmethod
+    def _found(point, started, snapshot_name):
         STATE.recovery_point_end_time = point["end_time"]
         STATE.recovery_point_wait_secs = time.monotonic() - started
         return {
@@ -352,29 +345,41 @@ class WaitForRecoveryPoint(_Runner):
         points = await client.list_recovery_points()
         candidates = [p for p in points if _parse_ts(p["start_time"]) >= not_before]
         for point in sorted(candidates, key=lambda p: _parse_ts(p["start_time"])):
-            body = await client.list_sources(point["end_time"], STATE.source_index)
-            sources = body.get("sources", [])
-            if sources and all(s.get("complete") for s in sources):
+            if await WaitForRecoveryPoint._has_source_complete(client, point):
                 return point
         return None
+
+    @staticmethod
+    async def _latest_point(client):
+        """Newest recovery point that has the source complete, or None."""
+        points = await client.list_recovery_points()
+        for point in sorted(points, key=lambda p: _parse_ts(p["start_time"]), reverse=True):
+            if await WaitForRecoveryPoint._has_source_complete(client, point):
+                return point
+        return None
+
+    @staticmethod
+    async def _has_source_complete(client, point):
+        body = await client.list_sources(point["end_time"], STATE.source_index)
+        sources = body.get("sources", [])
+        return bool(sources) and all(s.get("complete") for s in sources)
 
 
 class RestoreRecovery(_Runner):
     """Start the restore and wait for it to finish in one task.
 
     Rally adds a gap between tasks, so doing both in one runner makes Rally's service time for this
-    task the restore duration (from the start request until the restored index holds every doc).
+    task the restore duration (from the start request until the recovery status API reports it completed).
     """
 
     name = "restore-recovery"
-    required_params = ("restore_prefix", "timeout_secs", "poll_interval_secs", "use_status_api")
+    required_params = ("restore_prefix", "timeout_secs", "poll_interval_secs")
 
     async def __call__(self, es, params):
         self._require_params(params)
         _require_state(self.name, "source_index", "source_type", "expected_docs", "recovery_point_end_time", "recovery_point_wait_secs")
         timeout = float(params["timeout_secs"])
         interval = float(params["poll_interval_secs"])
-        use_status_api = bool(params["use_status_api"])
         # Unique per run so restores never collide and cleanup can target them.
         tag = f"{params['restore_prefix']}{uuid.uuid4().hex[:6]}"
         prefix, suffix = self._rename(tag)
@@ -384,22 +389,22 @@ class RestoreRecovery(_Runner):
 
         started = time.monotonic()
         body = await client.start_recovery(STATE.recovery_point_end_time, [STATE.source_index], mode="rename", prefix=prefix, suffix=suffix)
-        STATE.recovery_id = body["recovery_id"]
+        # The id goes into the status request path, so it gets the same check as every other name the track uses.
+        STATE.recovery_id = _require_plain_name(body.get("recovery_id"), "recovery id")
         resolved = body["resolved_sources"][0]
         if resolved.get("type", STATE.source_type) != STATE.source_type:
             raise RuntimeError(f"[{STATE.source_index}] was resolved as a [{resolved['type']}], expected a [{STATE.source_type}]")
         STATE.destination = _require_plain_index_name(resolved["destination"])
 
-        # One timeout covers the whole restore, whichever way completion is detected.
-        if use_status_api:
-            await self._wait_with_status_api(client, started, timeout, interval)
-        # The last request of the timed restore is the successful poll, so nothing else adds to the duration.
-        restored_docs, primary_shards = await self._wait_for_docs(client, started, timeout, interval)
+        # The last request of the timed restore is the poll that sees it completed, so nothing else adds to the duration.
+        recovery = await self._wait_for_completion(client, started, timeout, interval)
         restore_duration = time.monotonic() - started
+        server_duration = self._server_duration(recovery)
 
+        server_part = f" (cluster reports {server_duration:.2f}s)" if server_duration is not None else ""
         _report(
-            f"Restore of [{STATE.source_index}] to [{STATE.destination}] complete: "
-            f"{restored_docs}/{STATE.expected_docs} docs in {restore_duration:.2f}s, {primary_shards} primary shards, "
+            f"Restore of [{STATE.source_index}] ({STATE.expected_docs} docs) to [{STATE.destination}] complete in "
+            f"{restore_duration:.2f}s{server_part}, recovery [{STATE.recovery_id}], "
             f"recovery point wait {STATE.recovery_point_wait_secs:.2f}s"
         )
         return {
@@ -408,9 +413,8 @@ class RestoreRecovery(_Runner):
             "recovery_id": STATE.recovery_id,
             "destination": STATE.destination,
             "restore_duration_secs": restore_duration,
+            "server_restore_duration_secs": server_duration,
             "source_docs": STATE.expected_docs,
-            "restored_docs": restored_docs,
-            "restored_primary_shards": primary_shards,
             "recovery_point_wait_secs": STATE.recovery_point_wait_secs,
         }
 
@@ -427,56 +431,51 @@ class RestoreRecovery(_Runner):
         return f"{tag}-", None
 
     @staticmethod
-    async def _wait_with_status_api(client, started, timeout, interval):
+    async def _wait_for_completion(client, started, timeout, interval):
+        """Poll ``GET /_data_recovery/recoveries/{id}`` until the recovery is ``completed``; return that response.
+
+        It fails as soon as the recovery is ``failed`` or reports failures, and once ``timeout`` has passed.
+        Any other status (e.g. still running) means keep polling. A 404 or 503 is treated the same way, in
+        case the recovery is not visible yet right after it was started.
+
+        The restored copy itself is not queried here: a search on it can block until its shards are
+        recovered, which made a doc count poll time out on large restores. ``validate-restore`` checks the docs.
+        """
         deadline = started + timeout
+        status = None
         while True:
-            status = (await client.get_recovery(STATE.recovery_id)).get("status")
-            if status == "completed":
-                return
-            if status == "failed":
-                raise RuntimeError(f"recovery [{STATE.recovery_id}] failed")
+            try:
+                recovery = await client.get_recovery(STATE.recovery_id)
+            except Exception as e:
+                if _status(e) not in TRANSIENT_STATUSES:
+                    raise
+            else:
+                status = recovery.get("status")
+                failures = recovery.get("failures") or []
+                failure_count = recovery.get("total_failure_count") or len(failures)
+                if status == RECOVERY_FAILED or failure_count:
+                    raise RuntimeError(
+                        f"recovery [{STATE.recovery_id}] is [{status}] with {failure_count} failures: {json.dumps(failures[:5])}"
+                    )
+                if status == RECOVERY_COMPLETED:
+                    return recovery
+                logger.debug(
+                    "recovery [%s] is [%s], %s%% complete, still polling",
+                    STATE.recovery_id,
+                    status,
+                    (recovery.get("progress") or {}).get("percent_complete"),
+                )
             if time.monotonic() > deadline:
                 raise RuntimeError(f"recovery [{STATE.recovery_id}] still [{status}] after {timeout}s")
             await asyncio.sleep(interval)
 
     @staticmethod
-    async def _wait_for_docs(client, started, timeout, interval):
-        """Poll the restored index until it holds every source doc and no shard failed.
-
-        Returns ``(doc count, primary shard count)``.
-
-        TEMPORARY: this poll stands in for the recovery status API (see ``use_status_api``) until that API
-        is deployed to QA. Once it is, completion should come from the status API and this poll, together
-        with ``DataRecoveryClient.count_with_shards``, can go.
-
-        A 404, a 503 or a ``shard_restoring_exception`` 403 mean it is not ready yet (see ``_is_not_ready``).
-        """
-        deadline = started + timeout
-        last = None
-        failed = None
-        while True:
-            try:
-                last, shards, failed = await client.count_with_shards(STATE.destination)
-            except Exception as e:
-                if not _is_not_ready(e):
-                    raise
-            else:
-                # Some failed shards are expected while the restore is still in progress, so they mean
-                # "not ready, keep polling", not an error. They are only reported if the deadline passes.
-                if last == STATE.expected_docs and failed == 0:
-                    return last, shards
-                if failed:
-                    logger.debug("[%s] has %s docs and %s of %s shards failed, still polling", STATE.destination, last, failed, shards)
-                if last > STATE.expected_docs:
-                    raise RuntimeError(f"[{STATE.destination}] has {last} docs, expected {STATE.expected_docs}")
-            if time.monotonic() > deadline:
-                if last is None:
-                    raise RuntimeError(f"[{STATE.destination}] was not queryable after {timeout}s")
-                raise RuntimeError(
-                    f"[{STATE.destination}] has {last} docs and {failed} failed shards after {timeout}s, "
-                    f"expected {STATE.expected_docs} docs and 0 failed shards"
-                )
-            await asyncio.sleep(interval)
+    def _server_duration(recovery):
+        """Seconds between ``started_at`` and ``completed_at`` as the cluster reports them, or None if either is missing."""
+        try:
+            return (_parse_ts(recovery["completed_at"]) - _parse_ts(recovery["started_at"])).total_seconds()
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return None
 
 
 class ValidateRestore(_Runner):
@@ -516,21 +515,30 @@ class ValidateRestore(_Runner):
 
 
 class CleanupRecovery(_Runner):
-    """Delete the restored copy and the source (indices or data streams). Snapshots are never deleted.
+    """Delete the restored copy and/or the source (indices or data streams). Snapshots are never deleted.
 
-    Left out of the schedule with ``cleanup=false``. It must not be scheduled as a no-op: Rally
-    times a task from the Elasticsearch requests it makes, so a runner that makes none fails the task.
+    ``cleanup_restored`` and ``cleanup_source`` pick what is deleted, so the source can be kept for the next
+    run (``reuse_source``) while the restored copy is deleted. Left out of the schedule when both are off:
+    it must not be scheduled as a no-op, since Rally times a task from the Elasticsearch requests it makes,
+    so a runner that makes none fails the task.
     """
 
     name = "cleanup-recovery"
+    required_params = ("cleanup_restored", "cleanup_source")
 
     async def __call__(self, es, params):
-        names = [_require_plain_index_name(name) for name in (STATE.destination, STATE.source_index) if name]
+        self._require_params(params)
+        wanted = []
+        if _require_bool(params, "cleanup_restored"):
+            wanted.append(STATE.destination)
+        if _require_bool(params, "cleanup_source"):
+            wanted.append(STATE.source_index)
+        names = [_require_plain_index_name(name) for name in wanted if name]
         # The restored copy is the same kind as its source.
         base = "/_data_stream" if STATE.source_type == "data_stream" else ""
         for name in names:
             await self._ignore_missing(es.perform_request(method="DELETE", path=f"{base}/{name}"))
-        return {"weight": 1, "unit": "ops", "cleaned_up": True}
+        return {"weight": 1, "unit": "ops", "cleaned_up": names}
 
     @staticmethod
     async def _ignore_missing(awaitable):
