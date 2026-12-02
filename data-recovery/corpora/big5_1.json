@@ -1,0 +1,13 @@
+{
+  "name": "big5_1",
+  "base-url": "https://rally-tracks.elastic.co/big5",
+  "documents": [
+    {
+      "target-data-stream": "logs-benchmark-dev",
+      "source-file": "logs-1.ndjson.bz2",
+      "document-count": 139000967,
+      "compressed-bytes": 7103110671,
+      "uncompressed-bytes": 128687211682
+    }
+  ]
+}

@@ -41,9 +41,11 @@ The source data is a Rally corpus picked per run with the `corpus` track param, 
 | `geonames` (default) | index `geonames` | 11,396,503 | 0.3 GB | 3.5 GB | `population` |
 | `nyc_taxis` | index `nyc_taxis` | 165,346,692 | 4.8 GB | 80 GB | `passenger_count` |
 | `big5` | data stream `logs-benchmark-dev` | 1,171,840,430 | 60 GB | 1.08 TB | `metrics.size` |
+| `big5_1` | data stream `logs-benchmark-dev` | 139,000,967 | 7.1 GB | 129 GB | `metrics.size` |
+| `big5_2` | data stream `logs-benchmark-dev` | 274,827,350 | 14 GB | 254 GB | `metrics.size` |
 | `endpoint_file` | data stream `logs-endpoint.events.file-default` | 4,315,173 | 0.35 GB | ~11.5 GB (estimated) | `event.sequence` |
 
-`geonames` is the default so a plain run (for example against a local deployment) is quick; benchmark runs set `corpus:nyc_taxis` or `corpus:big5`. `endpoint_file` is a small data stream corpus for local runs. `ingest_percentage` scales how much is indexed, but not what is downloaded and decompressed: Rally always prepares every file of the corpus in full, so `big5` needs about 1.1 TB of disk on the load driver whatever the percentage. An unknown corpus fails to load the track (the Rally log names it).
+`geonames` is the default so a plain run (for example against a local deployment) is quick; benchmark runs set `corpus:nyc_taxis` or `corpus:big5`. `big5_1` (`logs-1` of `big5`) and `big5_2` (`logs-3` and `logs-5`, the two smallest files) are subsets of `big5` for a data stream restore without preparing the whole corpus: same data, data stream and checksum field. Rally caches corpora by name, so each prepares its own copy of its files. `endpoint_file` is a small data stream corpus for local runs. `ingest_percentage` scales how much is indexed, but not what is downloaded and decompressed: Rally always prepares every file of the corpus in full, so `big5` needs about 1.1 TB of disk on the load driver whatever the percentage. An unknown corpus fails to load the track (the Rally log names it).
 
 The corpus entries (`corpora/<name>.json`) and index mappings (`mappings/<name>.json`) are copied from [elastic/rally-tracks](https://github.com/elastic/rally-tracks) at `02806f0` (`geonames/`, `nyc_taxis/`, `big5/`, and the `endpoint-events-file` corpus of `elastic/security/`, whose entry lists no uncompressed size). The mappings keep their Serverless handling, so the shard count is the platform default there.
 
