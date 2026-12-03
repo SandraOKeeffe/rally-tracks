@@ -1,6 +1,6 @@
 {#- reuse_source leaves out loading the source, so a source kept by an earlier run (cleanup_source=false) is restored as is,
     from the newest recovery point that has it (recovery_point_mode defaults to latest).
-    cleanup_restored and cleanup_source default to cleanup.
+    cleanup_restored and cleanup_source default to cleanup, except that cleanup_source defaults to false with reuse_source.
     Switches go through p_bool: a JSON config may pass "false" as a string, which Jinja would treat as true (and,
     for cleanup_source, delete the source). True, "true", False and "false" (any case) are accepted; anything else
     fails to render, like an unknown corpus. -#}
@@ -9,7 +9,13 @@
 {% set p_validate_restore = p_bool[validate_restore | default(true) | string | lower][0] -%}
 {% set p_cleanup = p_bool[cleanup | default(true) | string | lower][0] -%}
 {% set p_cleanup_restored = p_bool[cleanup_restored | default(p_cleanup) | string | lower][0] -%}
-{% set p_cleanup_source = p_bool[cleanup_source | default(p_cleanup) | string | lower][0] -%}
+{#- A reused source is meant to be kept, so with reuse_source cleanup_source defaults to false whatever cleanup is. -#}
+{% set p_cleanup_source = p_bool[cleanup_source | default(p_cleanup and not p_reuse_source) | string | lower][0] -%}
+{#- restore_mode replace deletes docs from the source after the recovery point (modify-source) and restores the source over
+    itself, so there is no separate restored copy for cleanup_restored to delete. An unknown mode fails to render. -#}
+{% set p_restore_mode = {"rename": ["rename"], "replace": ["replace"]}[restore_mode | default("rename") | string | lower][0] -%}
+{% set p_replace = p_restore_mode == "replace" -%}
+{% set p_cleanup_restored = p_cleanup_restored and not p_replace -%}
 {
   "name": "restore-baseline",
   "description": "Load a Rally corpus into a source index or data stream, obtain a recovery point, restore it with mode rename and validate the restored index against the source",
@@ -73,10 +79,20 @@
         "poll_interval_secs": {{ poll_interval_secs | default(10) }}
       }
     },
+    {%- if p_replace %}
+    {
+      "name": "modify-source",
+      "operation": {
+        "operation-type": "modify-source",
+        "modify_docs": {{ modify_docs | default(1000) }}
+      }
+    },
+    {%- endif %}
     {
       "name": "restore-recovery",
       "operation": {
         "operation-type": "restore-recovery",
+        "restore_mode": "{{ p_restore_mode }}",
         "restore_prefix": "{{ restore_prefix | default('rally-restore-') }}",
         "timeout_secs": {{ recovery_timeout_secs | default(600) }},
         "poll_interval_secs": {{ restore_poll_interval_secs | default(2) }}

@@ -2,8 +2,10 @@
 
 The ``restore-baseline`` challenge loads a Rally corpus (picked with the ``corpus`` track param) into a
 source index or data stream with Rally's own bulk operation, obtains a recovery point (created via a
-snapshot locally, or waited for on a real deployment), restores it with ``mode: rename`` and validates
-the restored copy against the source.
+snapshot locally, or waited for on a real deployment), restores it and validates the restored data
+against what the source held. The restore either creates a copy under a new name (``restore_mode``
+``rename``), or deletes some docs from the source after the recovery point and restores the source over
+itself from that point (``replace``).
 
 Defaults live in the challenge definition only: the runners require their params (see
 ``required_params``) and fail with a clear message if one is missing.
@@ -31,6 +33,9 @@ TRANSIENT_STATUSES = (404, 503)
 # How wait-for-recovery-point gets a point: wait for an automatic one, create one with a snapshot, or take
 # the newest existing one (for a source reused from an earlier run).
 RECOVERY_POINT_MODES = ("wait", "snapshot", "latest")
+
+# Where restore-recovery restores the source to: a copy under a new name, or over the source itself.
+RESTORE_MODES = ("rename", "replace")
 
 # Recovery statuses reported by ``GET /_data_recovery/recoveries/{id}`` that end the wait.
 RECOVERY_COMPLETED = "completed"
@@ -150,6 +155,13 @@ class DataRecoveryClient:
         body = await self._request("GET", f"/{index}/_count")
         return body["count"]
 
+    async def delete_docs(self, index, max_docs):
+        """Delete up to ``max_docs`` docs and refresh, so a count afterwards sees the deletes; returns how many were deleted."""
+        params = {"refresh": "true", "conflicts": "proceed"}
+        body = {"max_docs": max_docs, "query": {"match_all": {}}}
+        result = await self._request("POST", f"/{index}/_delete_by_query", params=params, body=body)
+        return result["deleted"]
+
     async def field_types(self, target, field):
         """Mapped types of a field across the indices behind ``target`` (an index or a data stream).
 
@@ -182,6 +194,7 @@ class _RunState:
         self.recovery_point_wait_secs = None
         self.recovery_id = None
         self.destination = None
+        self.modified_docs = None
 
 
 STATE = _RunState()
@@ -365,36 +378,83 @@ class WaitForRecoveryPoint(_Runner):
         return bool(sources) and all(s.get("complete") for s in sources)
 
 
+class ModifySource(_Runner):
+    """Delete ``modify_docs`` docs from the source after the recovery point was found (``restore_mode`` ``replace``).
+
+    The restore then replaces the source with its state at that point, so ``validate-restore`` only passes if the
+    restore brought the deleted docs back. The deletes are checked here first, so a pass cannot come from deletes
+    that never happened. A fixed number of docs keeps this quick whatever the size of the source.
+    """
+
+    name = "modify-source"
+    required_params = ("modify_docs",)
+
+    async def __call__(self, es, params):
+        self._require_params(params)
+        _require_state(self.name, "source_index", "expected_docs", "recovery_point_end_time")
+        max_docs = params["modify_docs"]
+        if isinstance(max_docs, bool) or not isinstance(max_docs, int) or max_docs < 1:
+            raise ValueError(f"[modify_docs] must be a positive integer, got {max_docs!r}")
+        # Leave at least one doc, so the source is never emptied.
+        max_docs = min(max_docs, STATE.expected_docs - 1)
+        if max_docs < 1:
+            raise RuntimeError(f"[{STATE.source_index}] holds {STATE.expected_docs} docs, too few to delete some and keep one")
+        client = DataRecoveryClient(es)
+
+        deleted = await client.delete_docs(STATE.source_index, max_docs)
+        docs = await client.count(STATE.source_index)
+        if deleted < 1 or docs != STATE.expected_docs - deleted:
+            raise RuntimeError(
+                f"deleting {max_docs} docs from [{STATE.source_index}] deleted {deleted}, and it holds {docs} docs "
+                f"instead of {STATE.expected_docs - deleted}"
+            )
+        STATE.modified_docs = deleted
+        _report(f"Deleted {deleted} docs from [{STATE.source_index}] after recovery point {STATE.recovery_point_end_time}, {docs} left")
+        return {"weight": 1, "unit": "ops", "deleted_docs": deleted, "docs_left": docs}
+
+
 class RestoreRecovery(_Runner):
     """Start the restore and wait for it to finish in one task.
 
     Rally adds a gap between tasks, so doing both in one runner makes Rally's service time for this
     task the restore duration (from the start request until the recovery status API reports it completed).
+
+    With ``restore_mode`` ``rename`` the source is restored to a new name. With ``replace`` it is restored over
+    itself, so it is its own destination.
     """
 
     name = "restore-recovery"
-    required_params = ("restore_prefix", "timeout_secs", "poll_interval_secs")
+    required_params = ("restore_mode", "restore_prefix", "timeout_secs", "poll_interval_secs")
 
     async def __call__(self, es, params):
         self._require_params(params)
         _require_state(self.name, "source_index", "source_type", "expected_docs", "recovery_point_end_time", "recovery_point_wait_secs")
+        mode = params["restore_mode"]
+        if mode not in RESTORE_MODES:
+            raise ValueError(f"restore_mode must be one of {list(RESTORE_MODES)}, got [{mode}]")
         timeout = float(params["timeout_secs"])
         interval = float(params["poll_interval_secs"])
-        # Unique per run so restores never collide and cleanup can target them.
-        tag = f"{params['restore_prefix']}{uuid.uuid4().hex[:6]}"
-        prefix, suffix = self._rename(tag)
-        # Cleanup refuses names that are not plain, so check the name the restore will create before starting it.
-        _require_plain_index_name(f"{prefix or ''}{STATE.source_index}{suffix or ''}")
+        prefix = suffix = None
+        if mode == "rename":
+            # Unique per run so restores never collide and cleanup can target them.
+            tag = f"{params['restore_prefix']}{uuid.uuid4().hex[:6]}"
+            prefix, suffix = self._rename(tag)
+            # Cleanup refuses names that are not plain, so check the name the restore will create before starting it.
+            _require_plain_index_name(f"{prefix or ''}{STATE.source_index}{suffix or ''}")
         client = DataRecoveryClient(es)
 
         started = time.monotonic()
-        body = await client.start_recovery(STATE.recovery_point_end_time, [STATE.source_index], mode="rename", prefix=prefix, suffix=suffix)
+        body = await client.start_recovery(STATE.recovery_point_end_time, [STATE.source_index], mode=mode, prefix=prefix, suffix=suffix)
         # The id goes into the status request path, so it gets the same check as every other name the track uses.
         STATE.recovery_id = _require_plain_name(body.get("recovery_id"), "recovery id")
         resolved = body["resolved_sources"][0]
         if resolved.get("type", STATE.source_type) != STATE.source_type:
             raise RuntimeError(f"[{STATE.source_index}] was resolved as a [{resolved['type']}], expected a [{STATE.source_type}]")
-        STATE.destination = _require_plain_index_name(resolved["destination"])
+        destination = _require_plain_index_name(resolved["destination"])
+        if mode == "replace" and destination != STATE.source_index:
+            raise RuntimeError(f"replacing [{STATE.source_index}] would restore to [{destination}], expected the source itself")
+        # Only set once checked: later tasks (validate-restore, cleanup-recovery) act on this name.
+        STATE.destination = destination
 
         # The last request of the timed restore is the poll that sees it completed, so nothing else adds to the duration.
         recovery = await self._wait_for_completion(client, started, timeout, interval)
@@ -529,7 +589,8 @@ class CleanupRecovery(_Runner):
     async def __call__(self, es, params):
         self._require_params(params)
         wanted = []
-        if _require_bool(params, "cleanup_restored"):
+        # With restore_mode replace the source is its own destination: only cleanup_source may delete it.
+        if _require_bool(params, "cleanup_restored") and STATE.destination != STATE.source_index:
             wanted.append(STATE.destination)
         if _require_bool(params, "cleanup_source"):
             wanted.append(STATE.source_index)
@@ -554,6 +615,7 @@ def register(registry):
         DataRecoveryPreflight,
         RecordSource,
         WaitForRecoveryPoint,
+        ModifySource,
         RestoreRecovery,
         ValidateRestore,
         CleanupRecovery,

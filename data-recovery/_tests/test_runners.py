@@ -110,7 +110,9 @@ def _set_indexed(index="src", docs=3, at=0, source_type="index"):
 PREFLIGHT_PARAMS = {"source_index": "src", "restore_prefix": "rally-restore-"}
 RECORD_PARAMS = {"index": "src", "target_type": "index", "checksum_field": "n"}
 WAIT_PARAMS = {"recovery_point_mode": "wait", "recovery_repo": "data-recovery", "timeout_secs": 100, "poll_interval_secs": 0}
-RESTORE_PARAMS = {"restore_prefix": "rally-restore-", "timeout_secs": 100, "poll_interval_secs": 0}
+RESTORE_PARAMS = {"restore_mode": "rename", "restore_prefix": "rally-restore-", "timeout_secs": 100, "poll_interval_secs": 0}
+REPLACE_PARAMS = {**RESTORE_PARAMS, "restore_mode": "replace"}
+MODIFY_PARAMS = {"modify_docs": 2}
 CLEANUP_PARAMS = {"cleanup_restored": True, "cleanup_source": True}
 
 
@@ -309,7 +311,8 @@ def _restore_handler(on_status=lambda: _recovery()):
     def handler(method, path, params, body):
         if method == "POST" and path == "/_data_recovery/recoveries":
             source = body["sources"][0]
-            strategy = body["rename_strategy"]
+            # replace sends no rename strategy: the source is its own destination.
+            strategy = body.get("rename_strategy", {})
             destination = strategy.get("prefix", "") + source + strategy.get("suffix", "")
             source_type = track.STATE.source_type
             return {"recovery_id": "id1", "resolved_sources": [{"source": source, "type": source_type, "destination": destination}]}
@@ -823,6 +826,7 @@ def test_register_registers_all_runners():
         "data-recovery-preflight",
         "record-source",
         "wait-for-recovery-point",
+        "modify-source",
         "restore-recovery",
         "validate-restore",
         "cleanup-recovery",
@@ -836,6 +840,7 @@ def test_register_registers_all_runners():
         (track.DataRecoveryPreflight, PREFLIGHT_PARAMS),
         (track.RecordSource, RECORD_PARAMS),
         (track.WaitForRecoveryPoint, WAIT_PARAMS),
+        (track.ModifySource, MODIFY_PARAMS),
         (track.RestoreRecovery, RESTORE_PARAMS),
         (track.CleanupRecovery, CLEANUP_PARAMS),
     ],
@@ -853,6 +858,7 @@ def test_required_params_cover_every_param_the_runners_read():
     assert set(PREFLIGHT_PARAMS) == set(track.DataRecoveryPreflight.required_params)
     assert set(RECORD_PARAMS) == set(track.RecordSource.required_params)
     assert set(WAIT_PARAMS) == set(track.WaitForRecoveryPoint.required_params)
+    assert set(MODIFY_PARAMS) == set(track.ModifySource.required_params)
     assert set(RESTORE_PARAMS) == set(track.RestoreRecovery.required_params)
     assert set(CLEANUP_PARAMS) == set(track.CleanupRecovery.required_params)
 
@@ -862,6 +868,7 @@ def test_required_params_cover_every_param_the_runners_read():
     "runner, params",
     [
         (track.WaitForRecoveryPoint, WAIT_PARAMS),
+        (track.ModifySource, MODIFY_PARAMS),
         (track.RestoreRecovery, RESTORE_PARAMS),
         (track.ValidateRestore, {}),
     ],
@@ -872,3 +879,105 @@ async def test_runners_fail_clearly_when_an_earlier_task_has_not_set_the_state(r
     with pytest.raises(RuntimeError, match="from an earlier task"):
         await runner()(es, params)
     assert es.calls == []
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_in_replace_mode_restores_the_source_over_itself():
+    _set_recovery_point()
+    es = FakeEs(_restore_handler())
+    result = await track.RestoreRecovery()(es, REPLACE_PARAMS)
+    start = es.calls[0][3]
+    assert start["mode"] == "replace"
+    assert "rename_strategy" not in start
+    assert track.STATE.destination == "src"
+    assert result["destination"] == "src"
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_in_replace_mode_refuses_another_destination():
+    _set_recovery_point()
+
+    def handler(method, path, params, body):
+        return {"recovery_id": "id1", "resolved_sources": [{"source": "src", "type": "index", "destination": "other"}]}
+
+    with pytest.raises(RuntimeError, match=r"replacing \[src\] would restore to \[other\]"):
+        await track.RestoreRecovery()(FakeEs(handler), REPLACE_PARAMS)
+    # Later tasks act on STATE.destination, so an unexpected destination is never recorded.
+    assert track.STATE.destination is None
+
+
+@pytest.mark.asyncio
+async def test_restore_recovery_refuses_an_unknown_restore_mode():
+    _set_recovery_point()
+    es = FakeEs(_restore_handler())
+    with pytest.raises(ValueError, match="restore_mode must be one of"):
+        await track.RestoreRecovery()(es, {**RESTORE_PARAMS, "restore_mode": "overwrite"})
+    assert es.calls == []
+
+
+def _modify_handler(deleted, count):
+    def handler(method, path, params, body):
+        if path == "/src/_delete_by_query":
+            return {"deleted": min(deleted, body["max_docs"])}
+        if path == "/src/_count":
+            return {"count": count}
+        raise AssertionError(f"unexpected request {method} {path}")
+
+    return handler
+
+
+def _set_modify_state(docs=10):
+    _set_indexed(docs=docs)
+    track.STATE.recovery_point_end_time = _ts(21)
+
+
+@pytest.mark.asyncio
+async def test_modify_source_deletes_docs_and_checks_the_source_lost_them():
+    _set_modify_state(docs=10)
+    es = FakeEs(_modify_handler(deleted=2, count=8))
+    result = await track.ModifySource()(es, MODIFY_PARAMS)
+    method, path, params, body = es.calls[0]
+    assert (method, path) == ("POST", "/src/_delete_by_query")
+    assert params["refresh"] == "true"
+    assert body["max_docs"] == 2
+    assert result["deleted_docs"] == 2 and result["docs_left"] == 8
+    assert track.STATE.modified_docs == 2
+
+
+@pytest.mark.asyncio
+async def test_modify_source_always_leaves_a_doc():
+    _set_modify_state(docs=3)
+    es = FakeEs(_modify_handler(deleted=100, count=1))
+    result = await track.ModifySource()(es, {"modify_docs": 100})
+    assert es.calls[0][3]["max_docs"] == 2
+    assert result["docs_left"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted, count", [(0, 10), (2, 10), (2, 7)])
+async def test_modify_source_fails_when_the_deletes_did_not_take_effect(deleted, count):
+    _set_modify_state(docs=10)
+    with pytest.raises(RuntimeError, match="deleting 2 docs from"):
+        await track.ModifySource()(FakeEs(_modify_handler(deleted, count)), MODIFY_PARAMS)
+    assert track.STATE.modified_docs is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0, -1, "5", 2.5, True])
+async def test_modify_source_refuses_a_bad_doc_count(value):
+    _set_modify_state()
+    es = FakeEs(_modify_handler(2, 8))
+    with pytest.raises(ValueError, match="modify_docs"):
+        await track.ModifySource()(es, {"modify_docs": value})
+    assert es.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_source, deleted", [(False, []), (True, ["/src"])])
+async def test_cleanup_never_deletes_a_replaced_source_as_the_restored_copy(cleanup_source, deleted):
+    _set_indexed()
+    track.STATE.destination = "src"
+    es = FakeEs(lambda *a: {})
+    result = await track.CleanupRecovery()(es, {"cleanup_restored": True, "cleanup_source": cleanup_source})
+    assert [c[1] for c in es.calls] == deleted
+    assert result["cleaned_up"] == (["src"] if cleanup_source else [])

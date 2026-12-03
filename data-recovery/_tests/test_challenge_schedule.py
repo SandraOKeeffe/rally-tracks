@@ -133,8 +133,16 @@ def test_a_reused_source_uses_the_latest_recovery_point_by_default(params, mode)
 
 
 def test_challenge_provides_every_param_its_runners_require():
-    operations = {task["operation"]["operation-type"]: task["operation"] for task in _tasks().values()}
-    runners = (track.DataRecoveryPreflight, track.RecordSource, track.WaitForRecoveryPoint, track.RestoreRecovery, track.CleanupRecovery)
+    # replace schedules every runner, including modify-source.
+    operations = {task["operation"]["operation-type"]: task["operation"] for task in _tasks(restore_mode="replace").values()}
+    runners = (
+        track.DataRecoveryPreflight,
+        track.RecordSource,
+        track.WaitForRecoveryPoint,
+        track.ModifySource,
+        track.RestoreRecovery,
+        track.CleanupRecovery,
+    )
     for runner in runners:
         missing = set(runner.required_params) - set(operations[runner.name])
         assert not missing, f"{runner.name} requires {sorted(missing)} but the challenge does not set them"
@@ -216,6 +224,7 @@ README_PARAMS = {
     "recovery_repo": ("wait-for-recovery-point", ("operation", "recovery_repo")),
     "recovery_point_timeout_secs": ("wait-for-recovery-point", ("operation", "timeout_secs")),
     "poll_interval_secs": ("wait-for-recovery-point", ("operation", "poll_interval_secs")),
+    "restore_mode": ("restore-recovery", ("operation", "restore_mode")),
     "restore_prefix": ("restore-recovery", ("operation", "restore_prefix")),
     "recovery_timeout_secs": ("restore-recovery", ("operation", "timeout_secs")),
     "restore_poll_interval_secs": ("restore-recovery", ("operation", "poll_interval_secs")),
@@ -233,7 +242,7 @@ def _readme_defaults():
 
 def test_readme_parameter_table_matches_the_track_defaults():
     documented = _readme_defaults()
-    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore", "reuse_source"}
+    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore", "reuse_source", "modify_docs"}
     tasks = _tasks()
     for name, (task_name, path) in README_PARAMS.items():
         actual = tasks[task_name]
@@ -244,3 +253,67 @@ def test_readme_parameter_table_matches_the_track_defaults():
     assert documented["cleanup"] == "true" and "cleanup-recovery" in tasks
     assert documented["validate_restore"] == "true" and "validate-restore" in tasks
     assert documented["reuse_source"] == "false" and "index-source" in tasks
+    # modify-source is only scheduled with restore_mode=replace.
+    assert documented["modify_docs"] == str(_tasks(restore_mode="replace")["modify-source"]["operation"]["modify_docs"])
+
+
+def test_replace_deletes_docs_after_the_recovery_point_and_restores_over_the_source():
+    tasks = _tasks(restore_mode="replace")
+    names = list(tasks)
+    # The docs are deleted after the point was found, so the point holds them and the restore brings them back.
+    assert names.index("wait-for-recovery-point") < names.index("modify-source") < names.index("restore-recovery")
+    assert tasks["modify-source"]["operation"]["modify_docs"] == 1000
+    assert tasks["restore-recovery"]["operation"]["restore_mode"] == "replace"
+    assert "validate-restore" in tasks
+    assert "modify-source" not in _tasks()
+    assert _tasks()["restore-recovery"]["operation"]["restore_mode"] == "rename"
+
+
+@pytest.mark.parametrize(
+    "params, cleanup",
+    [
+        ({}, (False, True)),
+        ({"cleanup_restored": True}, (False, True)),
+        ({"cleanup_source": False}, None),
+        ({"cleanup": False}, None),
+    ],
+)
+def test_replace_has_no_restored_copy_to_clean_up(params, cleanup):
+    # The source is its own destination: only cleanup_source may delete it.
+    tasks = _tasks(restore_mode="replace", **params)
+    if cleanup is None:
+        assert "cleanup-recovery" not in tasks
+    else:
+        operation = tasks["cleanup-recovery"]["operation"]
+        assert (operation["cleanup_restored"], operation["cleanup_source"]) == cleanup
+
+
+def test_restore_mode_is_case_insensitive_and_an_unknown_one_fails_to_render():
+    assert _tasks(restore_mode="REPLACE")["restore-recovery"]["operation"]["restore_mode"] == "replace"
+    with pytest.raises(jinja2.exceptions.UndefinedError):
+        _render(restore_mode="overwrite")
+
+
+def test_replace_works_with_a_reused_source():
+    tasks = _tasks(restore_mode="replace", reuse_source=True)
+    assert "index-source" not in tasks and "modify-source" in tasks
+    assert tasks["wait-for-recovery-point"]["operation"]["recovery_point_mode"] == "latest"
+
+
+@pytest.mark.parametrize(
+    "params, source",
+    [
+        ({"reuse_source": True}, False),
+        ({"reuse_source": True, "cleanup": True}, False),
+        ({"reuse_source": True, "cleanup_source": True}, True),
+        ({"reuse_source": True, "restore_mode": "replace"}, None),
+        ({"reuse_source": True, "restore_mode": "replace", "cleanup_source": True}, True),
+    ],
+)
+def test_a_reused_source_is_kept_unless_cleanup_source_is_set(params, source):
+    tasks = _tasks(**params)
+    if source is None:
+        # replace has no restored copy either, so there is nothing to clean up.
+        assert "cleanup-recovery" not in tasks
+    else:
+        assert tasks["cleanup-recovery"]["operation"]["cleanup_source"] is source
