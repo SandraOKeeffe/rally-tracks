@@ -242,7 +242,7 @@ def _readme_defaults():
 
 def test_readme_parameter_table_matches_the_track_defaults():
     documented = _readme_defaults()
-    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore", "reuse_source", "modify_docs"}
+    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore", "reuse_source", "modify_docs", "ingest_repeats"}
     tasks = _tasks()
     for name, (task_name, path) in README_PARAMS.items():
         actual = tasks[task_name]
@@ -255,6 +255,38 @@ def test_readme_parameter_table_matches_the_track_defaults():
     assert documented["reuse_source"] == "false" and "index-source" in tasks
     # modify-source is only scheduled with restore_mode=replace.
     assert documented["modify_docs"] == str(_tasks(restore_mode="replace")["modify-source"]["operation"]["modify_docs"])
+    assert documented["ingest_repeats"] == str(sum(name.startswith("index-source") for name in tasks))
+
+
+@pytest.mark.parametrize("repeats", [3, "3"])
+def test_ingest_repeats_loads_the_corpus_that_many_times(repeats):
+    tasks = _tasks(corpus="nyc_taxis", ingest_repeats=repeats, ingest_percentage=50, bulk_size=1000, bulk_indexing_clients=2)
+    names = list(tasks)
+    passes = ["index-source", "index-source-2", "index-source-3"]
+    # Every pass runs after the source is created and before it is refreshed and recorded.
+    assert names[names.index("create-source") + 1 : names.index("refresh-source")] == passes
+    for name in passes:
+        assert tasks[name]["operation"] == tasks["index-source"]["operation"]
+        assert tasks[name]["clients"] == 2
+    assert tasks["index-source"]["operation"]["ingest-percentage"] == 50
+    assert tasks["index-source"]["operation"]["bulk-size"] == 1000
+
+
+def test_one_pass_by_default():
+    assert [name for name in _tasks() if name.startswith("index-source")] == ["index-source"]
+
+
+@pytest.mark.parametrize("value", [0, -1, "x", "", True, 2.5])
+def test_ingest_repeats_that_is_not_a_positive_integer_fails_to_render(value):
+    with pytest.raises(jinja2.exceptions.UndefinedError, match="ingest_repeats must be a positive integer"):
+        _render(ingest_repeats=value)
+
+
+def test_ingest_repeats_cannot_be_used_with_reuse_source():
+    # There is no load to repeat, so asking for more than one pass is a mistake rather than something to ignore.
+    with pytest.raises(jinja2.exceptions.UndefinedError, match="ingest_repeats cannot be used with reuse_source"):
+        _render(reuse_source=True, ingest_repeats=2)
+    assert "index-source" not in _tasks(reuse_source=True, ingest_repeats=1)
 
 
 def test_replace_deletes_docs_after_the_recovery_point_and_restores_over_the_source():

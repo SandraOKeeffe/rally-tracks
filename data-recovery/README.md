@@ -18,7 +18,7 @@ Challenges for the platform limits and for cluster state growth will be added on
 ## `restore-baseline`
 
 1. `preflight`: checks `GET /_data_recovery/points` answers, and that the source name and `restore_prefix` are plain names (so a bad value fails before anything is indexed).
-2. `delete-source`, `create-source`, `index-source`, `refresh-source`: Rally's own `delete-index` and `create-index` (or `delete-data-stream` and `create-data-stream`), `bulk` and `refresh` operations. They (re)create the source with the corpus mapping (an index) or the cluster's matching templates (a data stream) and load `ingest_percentage` of the corpus with `bulk_indexing_clients` clients. With `reuse_source=true` these three tasks are left out (`refresh-source` still runs), see [Reusing the source](#reusing-the-source).
+2. `delete-source`, `create-source`, `index-source`, `refresh-source`: Rally's own `delete-index` and `create-index` (or `delete-data-stream` and `create-data-stream`), `bulk` and `refresh` operations. They (re)create the source with the corpus mapping (an index) or the cluster's matching templates (a data stream) and load `ingest_percentage` of the corpus with `bulk_indexing_clients` clients. With `ingest_repeats` above 1 the load runs that many times, as `index-source`, `index-source-2`, ..., see [Loading the corpus more than once](#loading-the-corpus-more-than-once). With `reuse_source=true` these tasks are left out (`refresh-source` still runs), see [Reusing the source](#reusing-the-source).
 3. `record-source`: reads the doc count back from the source (so it stays right with `ingest_percentage` and with bulk items Rally reported as errors) and, unless `validate_restore=false`, the sum of the corpus's checksum field. It fails if that field is not mapped as an integer type.
 4. `wait-for-recovery-point`: finds the earliest recovery point that started after indexing finished and has the source `complete`.
    * `recovery_point_mode=wait` (default, real deployments): points are created automatically (about every 30 minutes), so this can wait that long.
@@ -65,6 +65,10 @@ Loading a large corpus takes most of a race, so the source can be loaded once an
 
 With `reuse_source=true` the source is not deleted, created or loaded, and the corpus is not downloaded either (Rally only prepares corpora a scheduled task uses), so `ingest_percentage`, `bulk_size` and `bulk_indexing_clients` have no effect. Rally fixes the schedule before the race starts, so it cannot check whether the source exists and load it only if it does not: if it is missing, `record-source` fails and says so. Keep `corpus` the same as the run that loaded the source. `record-source` still reads the doc count and checksum from the source. `recovery_point_mode` defaults to `latest`, so `wait-for-recovery-point` takes the newest point that already has the source instead of waiting for a new one: the source has not changed since it was loaded, so any point that has it complete holds every doc (and `validate-restore` would catch one that does not). Set `recovery_point_mode` explicitly to wait for, or snapshot, a new point instead.
 
+### Loading the corpus more than once
+
+`ingest_repeats` loads the corpus into the same source that many times, to get a source larger than the corpus (for example one large shard) without a larger download. Each pass is its own `bulk` task (`index-source`, `index-source-2`, ...), with the same `ingest_percentage`, `bulk_size` and `bulk_indexing_clients`, so Rally reports the throughput of each pass. The corpora have no doc ids, so every pass adds new docs: three passes of `nyc_taxis` hold about 496M docs. In an index without an index sort (`geonames`, `nyc_taxis`) the copies of a doc are written a corpus apart, so they do not compress better and the size on disk grows by about a pass each time. A logsdb data stream (`big5*`, `endpoint_file`) is sorted by host and `@timestamp`, so after merging the copies sit next to each other and compress well: its size grows by less than a pass. `record-source` counts and sums what the source holds, so validation works as usual. It cannot be combined with `reuse_source=true`, and a value that is not a positive integer fails to load the track.
+
 ### Restoring over the source
 
 With `restore_mode=replace` the source is restored over itself (`mode: replace`) instead of to a new name:
@@ -89,6 +93,7 @@ There is no separate restored copy, so `cleanup_restored` has no effect and `cle
 | `corpus` | `geonames` | Corpus to load into the source index or data stream, see [Corpora](#corpora). The source is deleted and recreated, unless `reuse_source` is set. |
 | `reuse_source` | `false` | Restore a source kept by an earlier run instead of loading it, see [Reusing the source](#reusing-the-source). |
 | `ingest_percentage` | `100` | Percentage of the corpus to load. |
+| `ingest_repeats` | `1` | How many times to load the corpus into the source, see [Loading the corpus more than once](#loading-the-corpus-more-than-once). Not with `reuse_source`. |
 | `bulk_size` | `5000` | Docs per bulk request. |
 | `bulk_indexing_clients` | `8` | Clients loading the corpus. |
 | `recovery_point_mode` | `wait` | `wait` for automatic points, `snapshot` to create one via a snapshot (local only), `latest` for the newest existing point. Defaults to `latest` with `reuse_source=true`. |

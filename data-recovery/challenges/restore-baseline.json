@@ -16,6 +16,12 @@
 {% set p_restore_mode = {"rename": ["rename"], "replace": ["replace"]}[restore_mode | default("rename") | string | lower][0] -%}
 {% set p_replace = p_restore_mode == "replace" -%}
 {% set p_cleanup_restored = p_cleanup_restored and not p_replace -%}
+{#- ingest_repeats loads the corpus that many times, as index-source, index-source-2, ...: each pass is a full bulk task over
+    ingest_percentage of the corpus, and its docs get new ids, so the source grows by a pass each time. It must be a positive
+    integer (as a number or a string) and can only be more than 1 when the source is loaded, not with reuse_source. -#}
+{% set p_ingest_repeats_raw = ingest_repeats | default(1) | string -%}
+{% set p_ingest_repeats = {"ok": [p_ingest_repeats_raw | int]}["ok" if p_ingest_repeats_raw.isdigit() and (p_ingest_repeats_raw | int) >= 1 else "ingest_repeats must be a positive integer, not " ~ p_ingest_repeats_raw][0] -%}
+{% set _ = {"ok": [0]}["ingest_repeats cannot be used with reuse_source" if p_reuse_source and p_ingest_repeats != 1 else "ok"][0] -%}
 {
   "name": "restore-baseline",
   "description": "Load a Rally corpus into a source index or data stream, obtain a recovery point, restore it with mode rename and validate the restored index against the source",
@@ -42,8 +48,9 @@
         "operation-type": "{{ 'create-data-stream' if p_is_data_stream else 'create-index' }}"
       }
     },
+    {%- for _ in range(p_ingest_repeats) %}
     {
-      "name": "index-source",
+      "name": "index-source{{ '' if loop.first else '-' ~ loop.index }}",
       "operation": {
         "operation-type": "bulk",
         "corpora": "{{ p_corpus }}",
@@ -52,6 +59,7 @@
       },
       "clients": {{ bulk_indexing_clients | default(8) }}
     },
+    {%- endfor %}
     {%- endif %}
     {
       "name": "refresh-source",
