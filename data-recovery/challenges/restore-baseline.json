@@ -1,16 +1,23 @@
 {#- reuse_source leaves out loading the source, so a source kept by an earlier run (cleanup_source=false) is restored as is,
     from the newest recovery point that has it (recovery_point_mode defaults to latest).
-    cleanup_restored and cleanup_source default to cleanup, except that cleanup_source defaults to false with reuse_source.
+    cleanup_restored and cleanup_source default to cleanup, except that cleanup_source defaults to false with reuse_source
+    or append_source.
     Switches go through p_bool: a JSON config may pass "false" as a string, which Jinja would treat as true (and,
     for cleanup_source, delete the source). True, "true", False and "false" (any case) are accepted; anything else
     fails to render, like an unknown corpus. -#}
 {% set p_bool = {"true": [true], "false": [false]} -%}
 {% set p_reuse_source = p_bool[reuse_source | default(false) | string | lower][0] -%}
+{#- append_source keeps the source as well, but still loads the corpus into it (ingest_repeats times), so each run
+    adds to a source kept by an earlier one. It and reuse_source contradict each other, so asking for both fails. -#}
+{% set p_append_source = p_bool[append_source | default(false) | string | lower][0] -%}
+{% set _ = {"ok": [0]}["append_source cannot be used with reuse_source" if p_reuse_source and p_append_source else "ok"][0] -%}
+{#- The source must already exist when it is kept: preflight checks, before anything is loaded or waited for. -#}
+{% set p_keep_source = p_reuse_source or p_append_source -%}
 {% set p_validate_restore = p_bool[validate_restore | default(true) | string | lower][0] -%}
 {% set p_cleanup = p_bool[cleanup | default(true) | string | lower][0] -%}
 {% set p_cleanup_restored = p_bool[cleanup_restored | default(p_cleanup) | string | lower][0] -%}
-{#- A reused source is meant to be kept, so with reuse_source cleanup_source defaults to false whatever cleanup is. -#}
-{% set p_cleanup_source = p_bool[cleanup_source | default(p_cleanup and not p_reuse_source) | string | lower][0] -%}
+{#- A reused or appended source is meant to be kept, so with either cleanup_source defaults to false whatever cleanup is. -#}
+{% set p_cleanup_source = p_bool[cleanup_source | default(p_cleanup and not p_keep_source) | string | lower][0] -%}
 {#- restore_mode replace deletes docs from the source after the recovery point (modify-source) and restores the source over
     itself, so there is no separate restored copy for cleanup_restored to delete. An unknown mode fails to render. -#}
 {% set p_restore_mode = {"rename": ["rename"], "replace": ["replace"]}[restore_mode | default("rename") | string | lower][0] -%}
@@ -32,10 +39,11 @@
       "operation": {
         "operation-type": "data-recovery-preflight",
         "source_index": "{{ p_source.target }}",
-        "restore_prefix": "{{ restore_prefix | default('rally-restore-') }}"
+        "restore_prefix": "{{ restore_prefix | default('rally-restore-') }}",
+        "require_source": {{ p_keep_source | tojson }}
       }
     },
-    {%- if not p_reuse_source %}
+    {%- if not p_keep_source %}
     {
       "name": "delete-source",
       "operation": {
@@ -48,6 +56,8 @@
         "operation-type": "{{ 'create-data-stream' if p_is_data_stream else 'create-index' }}"
       }
     },
+    {%- endif %}
+    {%- if not p_reuse_source %}
     {%- for _ in range(p_ingest_repeats) %}
     {
       "name": "index-source{{ '' if loop.first else '-' ~ loop.index }}",

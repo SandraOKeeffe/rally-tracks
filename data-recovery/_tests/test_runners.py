@@ -107,7 +107,7 @@ def _set_indexed(index="src", docs=3, at=0, source_type="index"):
 
 
 # The runners require every param (the challenge definition is the single source of defaults).
-PREFLIGHT_PARAMS = {"source_index": "src", "restore_prefix": "rally-restore-"}
+PREFLIGHT_PARAMS = {"source_index": "src", "restore_prefix": "rally-restore-", "require_source": False}
 RECORD_PARAMS = {"index": "src", "target_type": "index", "checksum_field": "n"}
 WAIT_PARAMS = {"recovery_point_mode": "wait", "recovery_repo": "data-recovery", "timeout_secs": 100, "poll_interval_secs": 0}
 RESTORE_PARAMS = {"restore_mode": "rename", "restore_prefix": "rally-restore-", "timeout_secs": 100, "poll_interval_secs": 0}
@@ -479,6 +479,55 @@ async def test_preflight_accepts_the_default_restore_prefix():
     es = FakeEs(lambda *a: {"recovery_points": [1]})
     result = await track.DataRecoveryPreflight()(es, PREFLIGHT_PARAMS)
     assert result["recovery_points_available"] == 1
+
+
+@pytest.mark.asyncio
+async def test_preflight_does_not_look_for_the_source_when_it_is_loaded_by_the_run():
+    es = FakeEs(lambda *a: {"recovery_points": []})
+    await track.DataRecoveryPreflight()(es, PREFLIGHT_PARAMS)
+    assert [path for _, path, _, _ in es.calls] == ["/_data_recovery/points"]
+
+
+@pytest.mark.asyncio
+async def test_preflight_checks_a_kept_source_exists():
+    def handler(method, path, params, body):
+        if path == "/src/_count":
+            return {"count": 42}
+        return {"recovery_points": [1]}
+
+    es = FakeEs(handler)
+    result = await track.DataRecoveryPreflight()(es, {**PREFLIGHT_PARAMS, "require_source": True})
+    assert result["existing_source_docs"] == 42
+    assert ("GET", "/src/_count", None, None) in es.calls
+
+
+@pytest.mark.asyncio
+async def test_preflight_fails_before_loading_into_a_missing_kept_source():
+    # A bulk request to a missing index would create it with dynamic mappings, so append_source must stop here.
+    def handler(method, path, params, body):
+        if path == "/src/_count":
+            raise FakeApiError(404)
+        return {"recovery_points": [1]}
+
+    with pytest.raises(RuntimeError, match=r"\[src\] does not exist, but reuse_source or append_source expects it"):
+        await track.DataRecoveryPreflight()(FakeEs(handler), {**PREFLIGHT_PARAMS, "require_source": True})
+
+
+@pytest.mark.asyncio
+async def test_preflight_passes_on_other_errors_checking_the_source():
+    def handler(method, path, params, body):
+        raise FakeApiError(503)
+
+    with pytest.raises(FakeApiError):
+        await track.DataRecoveryPreflight()(FakeEs(handler), {**PREFLIGHT_PARAMS, "require_source": True})
+
+
+@pytest.mark.asyncio
+async def test_preflight_refuses_a_require_source_that_is_not_a_bool():
+    es = FakeEs(lambda *a: {"recovery_points": []})
+    with pytest.raises(ValueError, match=r"\[require_source\] must be true or false"):
+        await track.DataRecoveryPreflight()(es, {**PREFLIGHT_PARAMS, "require_source": "false"})
+    assert es.calls == []
 
 
 @pytest.mark.asyncio

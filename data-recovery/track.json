@@ -6,6 +6,7 @@
 {% set corpus_config = {
   "geonames": {"target": "geonames", "target_type": "index", "checksum_field": "population"},
   "nyc_taxis": {"target": "nyc_taxis", "target_type": "index", "checksum_field": "passenger_count"},
+  "eql": {"target": "endgame-4.28.2-000001", "target_type": "index", "checksum_field": "process.pid"},
   "big5": {"target": "logs-benchmark-dev", "target_type": "data_stream", "checksum_field": "metrics.size"},
   "big5_1": {"target": "logs-benchmark-dev", "target_type": "data_stream", "checksum_field": "metrics.size"},
   "big5_2": {"target": "logs-benchmark-dev", "target_type": "data_stream", "checksum_field": "metrics.size"},

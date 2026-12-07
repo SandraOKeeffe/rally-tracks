@@ -98,7 +98,7 @@ def test_switches_passed_as_strings_mean_what_they_say(value, expected):
     assert ("validate-restore" in tasks) is expected
 
 
-@pytest.mark.parametrize("param", ["reuse_source", "validate_restore", "cleanup", "cleanup_restored", "cleanup_source"])
+@pytest.mark.parametrize("param", ["reuse_source", "append_source", "validate_restore", "cleanup", "cleanup_restored", "cleanup_source"])
 @pytest.mark.parametrize("value", ["no", "0", "yes", ""])
 def test_switches_that_are_not_true_or_false_fail_to_render(param, value):
     with pytest.raises(jinja2.exceptions.UndefinedError):
@@ -201,7 +201,11 @@ def test_each_corpus_renders_a_consistent_track(corpus, build_flavor):
     field = tasks["record-source"]["operation"]["checksum_field"]
     if field is not None and target_type == "index":
         mapping = json.loads(jinja2.Template((TRACK_DIR / index["body"]).read_text()).render(build_flavor=build_flavor))
-        field_type = mapping["mappings"]["properties"][field]["type"]
+        # A dotted field (e.g. process.pid) is an object path in the mapping.
+        field_mapping = mapping["mappings"]
+        for part in field.split("."):
+            field_mapping = field_mapping["properties"][part]
+        field_type = field_mapping["type"]
         assert field_type in track.INTEGER_FIELD_TYPES, f"checksum field [{field}] is a {field_type}"
 
 
@@ -242,7 +246,8 @@ def _readme_defaults():
 
 def test_readme_parameter_table_matches_the_track_defaults():
     documented = _readme_defaults()
-    assert set(documented) == set(README_PARAMS) | {"cleanup", "validate_restore", "reuse_source", "modify_docs", "ingest_repeats"}
+    extras = {"cleanup", "validate_restore", "reuse_source", "append_source", "modify_docs", "ingest_repeats"}
+    assert set(documented) == set(README_PARAMS) | extras
     tasks = _tasks()
     for name, (task_name, path) in README_PARAMS.items():
         actual = tasks[task_name]
@@ -253,6 +258,7 @@ def test_readme_parameter_table_matches_the_track_defaults():
     assert documented["cleanup"] == "true" and "cleanup-recovery" in tasks
     assert documented["validate_restore"] == "true" and "validate-restore" in tasks
     assert documented["reuse_source"] == "false" and "index-source" in tasks
+    assert documented["append_source"] == "false" and "create-source" in tasks
     # modify-source is only scheduled with restore_mode=replace.
     assert documented["modify_docs"] == str(_tasks(restore_mode="replace")["modify-source"]["operation"]["modify_docs"])
     assert documented["ingest_repeats"] == str(sum(name.startswith("index-source") for name in tasks))
@@ -280,6 +286,40 @@ def test_one_pass_by_default():
 def test_ingest_repeats_that_is_not_a_positive_integer_fails_to_render(value):
     with pytest.raises(jinja2.exceptions.UndefinedError, match="ingest_repeats must be a positive integer"):
         _render(ingest_repeats=value)
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_append_source_loads_into_the_kept_source_without_recreating_it(repeats):
+    tasks = _tasks(corpus="nyc_taxis", append_source=True, ingest_repeats=repeats)
+    passes = ["index-source"] + [f"index-source-{n}" for n in range(2, repeats + 1)]
+    assert list(tasks) == ["preflight", *passes, *BASE[BASE.index("refresh-source") :], "validate-restore", "cleanup-recovery"]
+    # preflight fails at once if the source is missing, rather than bulk creating it with dynamic mappings.
+    assert tasks["preflight"]["operation"]["require_source"] is True
+    # The source just changed, so an existing point would miss the new docs.
+    assert tasks["wait-for-recovery-point"]["operation"]["recovery_point_mode"] == "wait"
+    # The source keeps growing from run to run; the restored copy is still deleted.
+    assert (tasks["cleanup-recovery"]["operation"]["cleanup_restored"], tasks["cleanup-recovery"]["operation"]["cleanup_source"]) == (
+        True,
+        False,
+    )
+    assert _tasks(append_source=True, cleanup_source=True)["cleanup-recovery"]["operation"]["cleanup_source"] is True
+
+
+@pytest.mark.parametrize("params, required", [({}, False), ({"reuse_source": True}, True), ({"append_source": True}, True)])
+def test_preflight_requires_the_source_only_when_it_is_kept(params, required):
+    assert _tasks(**params)["preflight"]["operation"]["require_source"] is required
+
+
+def test_append_source_cannot_be_used_with_reuse_source():
+    with pytest.raises(jinja2.exceptions.UndefinedError, match="append_source cannot be used with reuse_source"):
+        _render(append_source=True, reuse_source=True)
+
+
+def test_append_source_works_with_replace():
+    tasks = _tasks(append_source=True, restore_mode="replace")
+    names = list(tasks)
+    assert names.index("index-source") < names.index("modify-source") < names.index("restore-recovery")
+    assert "create-source" not in tasks
 
 
 def test_ingest_repeats_cannot_be_used_with_reuse_source():

@@ -225,17 +225,39 @@ class _Runner:
 
 
 class DataRecoveryPreflight(_Runner):
+    """Check the run can work before anything is loaded or waited for.
+
+    With ``require_source`` (reuse_source or append_source) the source kept by an earlier run must exist. For
+    append_source this matters most: a bulk request to a missing index makes Elasticsearch create it with
+    dynamic mappings, so the run would go on against a source without the corpus mapping.
+    """
+
     name = "data-recovery-preflight"
-    required_params = ("source_index", "restore_prefix")
+    required_params = ("source_index", "restore_prefix", "require_source")
 
     async def __call__(self, es, params):
         self._require_params(params)
         # Fail on bad names now, not after indexing and waiting for a recovery point.
-        _require_plain_index_name(params["source_index"])
+        source = _require_plain_index_name(params["source_index"])
         _require_plain_name(params["restore_prefix"], "restore prefix")
+        require_source = _require_bool(params, "require_source")
         STATE.reset()
-        points = await DataRecoveryClient(es).list_recovery_points(size=1)
-        return {"weight": 1, "unit": "ops", "recovery_points_available": len(points)}
+        client = DataRecoveryClient(es)
+        result = {"weight": 1, "unit": "ops"}
+        if require_source:
+            try:
+                result["existing_source_docs"] = await client.count(source)
+            except Exception as e:
+                if _status(e) != 404:
+                    raise
+                raise RuntimeError(
+                    f"[{source}] does not exist, but reuse_source or append_source expects it from an earlier run: "
+                    "load it first with cleanup_source=false"
+                ) from e
+            _report(f"Kept source [{source}] holds {result['existing_source_docs']} docs")
+        points = await client.list_recovery_points(size=1)
+        result["recovery_points_available"] = len(points)
+        return result
 
 
 class RecordSource(_Runner):
@@ -268,7 +290,7 @@ class RecordSource(_Runner):
         except Exception as e:
             if _status(e) != 404:
                 raise
-            # Only reachable with reuse_source=true: otherwise the source was just created.
+            # preflight checks a kept source exists, so this is only reached if it was deleted since.
             raise RuntimeError(f"[{index}] does not exist: load it with reuse_source=false (and cleanup_source=false to keep it)") from e
         if docs < 1:
             raise RuntimeError(f"[{index}] holds no docs after loading the corpus")

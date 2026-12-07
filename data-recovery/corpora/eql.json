@@ -1,0 +1,13 @@
+{
+  "name": "eql",
+  "base-url": "https://rally-tracks.elastic.co/eql",
+  "documents": [
+    {
+      "target-index": "endgame-4.28.2-000001",
+      "source-file": "endgame-4.28.2-000001-documents.json.bz2",
+      "document-count": 60782211,
+      "compressed-bytes": 4875067116,
+      "uncompressed-bytes": 117268958204
+    }
+  ]
+}
