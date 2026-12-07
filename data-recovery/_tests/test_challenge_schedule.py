@@ -209,6 +209,36 @@ def test_each_corpus_renders_a_consistent_track(corpus, build_flavor):
         assert field_type in track.INTEGER_FIELD_TYPES, f"checksum field [{field}] is a {field_type}"
 
 
+def _flat_settings(settings, prefix=""):
+    flat = {}
+    for key, value in settings.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            flat.update(_flat_settings(value, name + "."))
+        else:
+            flat[name.removeprefix("index.")] = value
+    return flat
+
+
+INDEX_CORPORA = [corpus for corpus in CORPORA if (TRACK_DIR / "mappings" / f"{corpus}.json").is_file()]
+
+
+@pytest.mark.parametrize("corpus", INDEX_CORPORA)
+@pytest.mark.parametrize("serverless_operator", [False, True])
+def test_index_bodies_leave_shards_and_replicas_to_serverless(corpus, serverless_operator):
+    # The benchmark sets the shard count with a cluster default, which an explicit number_of_shards would override;
+    # number_of_replicas 0 would leave the index with no search shards. Both come back only on request.
+    template = jinja2.Template((TRACK_DIR / "mappings" / f"{corpus}.json").read_text())
+    params = {"build_flavor": "serverless", "serverless_operator": serverless_operator}
+    settings = _flat_settings(json.loads(template.render(**params))["settings"])
+    assert "number_of_shards" not in settings and "number_of_replicas" not in settings, settings
+    requested = _flat_settings(json.loads(template.render(**params, include_non_serverless_index_settings=True))["settings"])
+    if serverless_operator:
+        assert "number_of_shards" in requested
+    else:
+        assert "number_of_shards" not in requested
+
+
 def test_default_corpus_is_geonames():
     assert _render()["corpora"][0]["name"] == "geonames"
 

@@ -2810,8 +2810,10 @@
                 }
             },
             {# non-serverless-index-settings-marker-start #}{%- if build_flavor != "serverless" or serverless_operator == true -%}
+            {%- if include_non_serverless_index_settings | default(build_flavor != "serverless") %}
             "number_of_replicas": "{{number_of_replicas | default(0)}}",
             "number_of_shards": "{{number_of_shards | default(5)}}",
+            {%- endif -%}
             {%- endif -%}{# non-serverless-index-settings-marker-end #}
             "refresh_interval": "30s"
         }
